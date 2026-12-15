@@ -1,0 +1,23 @@
+[workspace]
+members = ["core", "indexer", "cli", "worker"]
+resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+
+[profile.release]
+# Optimized for Cloudflare Workers Wasm binary size (do NOT set strip = true;
+# wasm-bindgen relies on the target_features custom section).
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

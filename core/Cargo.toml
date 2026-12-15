@@ -1,0 +1,13 @@
+[package]
+name = "aero-autovoter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure, I/O-free Aerodrome veAERO/sAERO autovoter domain model and backtest engine"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tiny-keccak = { version = "2", features = ["keccak"] }
+
+[lints]
+workspace = true

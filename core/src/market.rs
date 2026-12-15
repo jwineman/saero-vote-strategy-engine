@@ -1,0 +1,113 @@
+use crate::types::{Bps, GaugeId, PoolId, TokenId, UtcDay};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SCHEMA_VERSION: u16 = 1;
+
+/// One archive-quoted liquidation point from on-chain `Metaquoter.quoteExactInput`
+/// at a finalized day's settlement block.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct QuotePoint {
+    pub size_usd: f64,
+    pub net_usdc: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolEra {
+    LegacyV2,
+    V3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolKind {
+    SlipstreamV3,
+    VolatileV2,
+    StableV2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewardSource {
+    TradingFee,
+    BribeIncentive,
+    Mev,
+}
+
+/// Raw per-token reward emitted by a pool on a finalized day.
+/// No slippage, gas, or protocol fee is baked in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenReward {
+    pub token: TokenId,
+    pub symbol: String,
+    pub amount: f64,
+    pub spot_price_usd: f64,
+    pub source: RewardSource,
+}
+
+impl TokenReward {
+    #[must_use]
+    pub fn gross_usd(&self) -> f64 {
+        (self.amount * self.spot_price_usd).max(0.0)
+    }
+}
+
+/// Immutable on-chain facts for one Aerodrome pool on one finalized day.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolDayFacts {
+    pub pool_id: PoolId,
+    pub gauge_id: Option<GaugeId>,
+    pub symbol: String,
+    pub token0: TokenId,
+    pub token1: TokenId,
+    pub kind: PoolKind,
+    pub fee_tier: Bps,
+    pub tvl_usd: f64,
+    pub total_votes_aero: f64,
+    pub gauge_cap_votes: Option<f64>,
+    pub rewards: Vec<TokenReward>,
+    /// Optional 3-hour fee integration substeps (USD) captured during sync for intraday mining.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substep_fees_usd: Vec<f64>,
+}
+
+impl PoolDayFacts {
+    #[must_use]
+    pub fn is_capped(&self) -> bool {
+        self.gauge_cap_votes
+            .is_some_and(|cap| cap > 0.0 && self.total_votes_aero >= cap * 0.995)
+    }
+
+    #[must_use]
+    pub fn gross_revenue_usd(&self) -> f64 {
+        self.rewards.iter().map(TokenReward::gross_usd).sum()
+    }
+}
+
+/// Immutable, finalized on-chain market snapshot for one complete UTC day.
+/// Never contains in-progress partial days or derived APRs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FinalizedMarketDay {
+    pub schema_version: u16,
+    pub day: UtcDay,
+    pub era: ProtocolEra,
+    pub block_number: u64,
+    pub block_timestamp: i64,
+    pub duration_hours: f64,
+    pub aero_price_usd: f64,
+    pub pools: Vec<PoolDayFacts>,
+    /// Optional archive-quoted liquidation curves (`TokenId -> sorted QuotePoint`s)
+    /// captured at `block_number` via Aerodrome `Metaquoter`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_quote_curves: BTreeMap<TokenId, Vec<QuotePoint>>,
+}
+
+/// Separate type for in-progress "today" — cannot be passed into `run_backtest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveMarketState {
+    pub as_of_ts: i64,
+    pub elapsed_hours: f64,
+    pub aero_price_usd: f64,
+    pub pools: Vec<PoolDayFacts>,
+}

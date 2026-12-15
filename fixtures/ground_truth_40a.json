@@ -1,0 +1,15 @@
+{
+  "voter": { "kind": "forty_acres" },
+  "max_mae_pct": 4.0,
+  "max_week_drift_pct": 10.0,
+  "weeks": [
+    { "label": "2026-09-10", "week_start": 20706, "week_end": 20706, "expected_apr_pct": 55.0 },
+    { "label": "2026-10-29..11-04", "week_start": 20755, "week_end": 20761, "expected_apr_pct": 17.5 },
+    { "label": "2026-11-05..11-11", "week_start": 20762, "week_end": 20768, "expected_apr_pct": 19.0 },
+    { "label": "2026-11-12..11-18", "week_start": 20769, "week_end": 20775, "expected_apr_pct": 27.0 },
+    { "label": "2026-11-19..11-25", "week_start": 20776, "week_end": 20782, "expected_apr_pct": 28.0 },
+    { "label": "2026-11-26..12-02", "week_start": 20783, "week_end": 20789, "expected_apr_pct": 28.0 },
+    { "label": "2026-12-03..12-09", "week_start": 20790, "week_end": 20796, "expected_apr_pct": 49.0 },
+    { "label": "2026-12-10..12-13", "week_start": 20797, "week_end": 20800, "expected_apr_pct": 22.0 }
+  ]
+}

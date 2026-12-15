@@ -1,0 +1,18 @@
+{
+  "name": "saero-vote-strategy-engine",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Wingman — sAERO vote strategy backtest engine & Cloudflare Workers deployment",
+  "scripts": {
+    "build:frontend": "npm --prefix frontend run build",
+    "build:worker": "cd worker && worker-build --release",
+    "build:cf": "npm run build:frontend && npm run build:worker",
+    "dev:cli": "cargo run -p aero-autovoter-cli -- serve",
+    "dev:cf": "npm run build:frontend && node scripts/run-wrangler.mjs dev",
+    "seed:cf": "node scripts/seed-cf.mjs",
+    "deploy:cf": "npm run build:frontend && node scripts/run-wrangler.mjs deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

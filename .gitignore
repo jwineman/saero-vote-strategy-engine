@@ -1,0 +1,12 @@
+target/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+worker/build/
+.wrangler/
+*.tsbuildinfo
+.env
+data/market/
+data/voter/
+data/index/
+data/cache/

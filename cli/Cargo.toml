@@ -1,0 +1,22 @@
+[package]
+name = "aero-autovoter-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local CLI and HTTP server for aero-autovoter backfills, verification, auditing, and backtesting"
+
+[dependencies]
+aero-autovoter-core = { path = "../core" }
+aero-autovoter-indexer = { path = "../indexer" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower-http = { version = "0.6", features = ["cors"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

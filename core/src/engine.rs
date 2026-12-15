@@ -1,0 +1,875 @@
+use crate::liquidation::{
+    LiquidationModel, deepest_token_tvl_map, liquidate_reward_to_usdc, liquidate_to_usdc,
+};
+use crate::market::{FinalizedMarketDay, PoolDayFacts, PoolKind};
+use crate::policy::{StrategySpec, VotingStrategy, normalize_weights};
+use crate::types::{Bps, PoolId, UtcDay};
+use crate::voter::{FinalizedVoterDay, ObservedVoterId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::num::NonZeroUsize;
+
+const HOURS_PER_YEAR: f64 = 24.0 * 365.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompoundingMode {
+    PayoutUsdc,
+    CompoundAero,
+}
+
+/// Unified competitor model: both simulated strategies and real on-chain
+/// autovoters flow through the exact same pure settlement pipeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompetitorSpec {
+    Simulated {
+        id: String,
+        label: String,
+        policy: StrategySpec,
+        tranches: NonZeroUsize,
+        cooldown_hours: u32,
+        compounding: CompoundingMode,
+        protocol_fee: Bps,
+    },
+    Observed {
+        id: String,
+        label: String,
+        voter: ObservedVoterId,
+        compounding: CompoundingMode,
+        protocol_fee: Bps,
+    },
+}
+
+impl CompetitorSpec {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Simulated { id, .. } | Self::Observed { id, .. } => id,
+        }
+    }
+
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Simulated { label, .. } | Self::Observed { label, .. } => label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestRequest {
+    pub initial_aero: f64,
+    pub start_day: Option<UtcDay>,
+    pub end_day: Option<UtcDay>,
+    pub liquidation: LiquidationModel,
+    pub competitors: Vec<CompetitorSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DayResult {
+    pub day: UtcDay,
+    pub iso_date: String,
+    pub aero_balance: f64,
+    pub usdc_claimed_cumulative: f64,
+    pub day_revenue_usd: f64,
+    pub annualized_apr_pct: f64,
+    pub allocations: BTreeMap<PoolId, f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompetitorMetrics {
+    pub realized_apr_pct: f64,
+    pub total_revenue_usd: f64,
+    pub final_aero_balance: f64,
+    pub apr_volatility_pct: f64,
+    pub days_evaluated: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompetitorResult {
+    pub id: String,
+    pub label: String,
+    pub metrics: CompetitorMetrics,
+    pub series: Vec<DayResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestResult {
+    pub start_day: UtcDay,
+    pub end_day: UtcDay,
+    pub competitors: Vec<CompetitorResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BacktestError {
+    NonPositiveInitialAero,
+    NoCompetitors,
+    InsufficientHistory,
+}
+
+impl fmt::Display for BacktestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonPositiveInitialAero => write!(f, "initial_aero must be positive"),
+            Self::NoCompetitors => write!(f, "at least one competitor must be specified"),
+            Self::InsufficientHistory => {
+                write!(f, "at least 2 finalized market days are required")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BacktestError {}
+
+/// Pure settlement shared identically by `CompetitorSpec::Simulated` and
+/// `CompetitorSpec::Observed` — guarantees apples-to-apples net USD & APR math.
+#[must_use]
+pub fn settle_day(
+    day: &FinalizedMarketDay,
+    allocations: &BTreeMap<PoolId, f64>,
+    stake_aero: f64,
+    include_marginal_dilution: bool,
+    liquidation: &LiquidationModel,
+    protocol_fee: Bps,
+) -> f64 {
+    if stake_aero <= 0.0 || allocations.is_empty() {
+        return 0.0;
+    }
+
+    let pools_by_id: HashMap<&PoolId, &PoolDayFacts> =
+        day.pools.iter().map(|p| (&p.pool_id, p)).collect();
+    let token_tvls = deepest_token_tvl_map(&day.pools);
+
+    let mut total_net_usd = 0.0_f64;
+    for (pool_id, &weight) in allocations {
+        if weight <= 0.0 {
+            continue;
+        }
+        let Some(pool) = pools_by_id.get(pool_id) else {
+            continue;
+        };
+        let votes = stake_aero * weight;
+        let denom = if include_marginal_dilution {
+            pool.total_votes_aero + votes
+        } else {
+            pool.total_votes_aero
+        };
+        if denom <= 0.0 {
+            continue;
+        }
+        let share = (votes / denom).min(1.0);
+
+        for rew in &pool.rewards {
+            let gross = rew.gross_usd() * share;
+            let eff_tvl = if liquidation.use_deepest_token_tvl {
+                token_tvls
+                    .get(&rew.token)
+                    .copied()
+                    .unwrap_or(pool.tvl_usd)
+                    .max(pool.tvl_usd)
+            } else {
+                pool.tvl_usd
+            };
+            let quote_curve = day.token_quote_curves.get(&rew.token).map(Vec::as_slice);
+            total_net_usd += liquidate_reward_to_usdc(
+                gross,
+                eff_tvl,
+                pool.fee_tier,
+                pool.kind,
+                quote_curve,
+                liquidation,
+            );
+        }
+    }
+
+    let fee_keep = (1.0 - protocol_fee.as_fraction()).max(0.0);
+    total_net_usd * fee_keep
+}
+
+/// Configuration for evaluating any custom `VotingStrategy` (struct, closure, or WASM adapter)
+/// through the exact same settlement, dilution, tranche, and compounding pipeline as built-in specs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulatedConfig {
+    pub id: String,
+    pub label: String,
+    pub initial_aero: f64,
+    pub start_day: Option<UtcDay>,
+    pub end_day: Option<UtcDay>,
+    pub tranches: NonZeroUsize,
+    pub cooldown_hours: u32,
+    pub compounding: CompoundingMode,
+    pub protocol_fee: Bps,
+    pub liquidation: LiquidationModel,
+}
+
+/// Evaluates any custom [`VotingStrategy`] implementation against immutable `FinalizedMarketDay`
+/// history using the exact same settlement, dilution, tranche, and compounding rules as `run_backtest`.
+pub fn evaluate_strategy(
+    market_days: &[FinalizedMarketDay],
+    strategy: &dyn VotingStrategy,
+    config: &SimulatedConfig,
+) -> Result<CompetitorResult, BacktestError> {
+    if !config.initial_aero.is_finite() || config.initial_aero <= 0.0 {
+        return Err(BacktestError::NonPositiveInitialAero);
+    }
+    let window: Vec<&FinalizedMarketDay> = market_days
+        .iter()
+        .filter(|d| config.start_day.is_none_or(|s| d.day >= s))
+        .filter(|d| config.end_day.is_none_or(|e| d.day <= e))
+        .collect();
+    if window.len() < 2 {
+        return Err(BacktestError::InsufficientHistory);
+    }
+    Ok(evaluate_simulated_window(&window, strategy, config))
+}
+
+fn evaluate_simulated_window(
+    window: &[&FinalizedMarketDay],
+    strategy: &dyn VotingStrategy,
+    config: &SimulatedConfig,
+) -> CompetitorResult {
+    let mut aero_balance = config.initial_aero;
+    let mut usdc_claimed = 0.0_f64;
+    let mut series = Vec::with_capacity(window.len().saturating_sub(1));
+
+    let tranche_count = config.tranches.get();
+    let cooldown_secs = i64::from(config.cooldown_hours) * 3_600;
+    let first_ts = window[1].day.start_ts();
+    let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
+    let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
+        .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
+        .collect();
+
+    let mut prior_days: Vec<FinalizedMarketDay> = Vec::with_capacity(window.len());
+    prior_days.push(window[0].clone());
+
+    for (offset, &current) in window[1..].iter().enumerate() {
+        let idx = offset + 1;
+        let cur_ts = current.day.start_ts();
+        let needs_rotation = (0..tranche_count).any(|t| {
+            tranche_weights[t].is_empty() || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs)
+        });
+        if needs_rotation {
+            let target =
+                normalize_weights(strategy.vote(&prior_days, aero_balance, &config.liquidation));
+            if !target.is_empty() {
+                for t in 0..tranche_count {
+                    let can_rotate = tranche_weights[t].is_empty()
+                        || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs);
+                    if can_rotate {
+                        tranche_weights[t] = target.clone();
+                        if idx > 1 || t == 0 {
+                            tranche_last_rebalance[t] = cur_ts;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut allocations: BTreeMap<PoolId, f64> = BTreeMap::new();
+        for tw in &tranche_weights {
+            for (pid, &w) in tw {
+                *allocations.entry(pid.clone()).or_insert(0.0) += w / (tranche_count as f64);
+            }
+        }
+
+        let day_revenue_usd = settle_day(
+            current,
+            &allocations,
+            aero_balance,
+            true,
+            &config.liquidation,
+            config.protocol_fee,
+        );
+
+        let annual_factor = HOURS_PER_YEAR / current.duration_hours.max(1.0);
+        let aero_px = current.aero_price_usd.max(1e-6);
+        let annualized_apr_pct =
+            (day_revenue_usd / (aero_balance * aero_px).max(1e-9)) * annual_factor * 100.0;
+
+        match config.compounding {
+            CompoundingMode::PayoutUsdc => {
+                usdc_claimed += day_revenue_usd;
+            }
+            CompoundingMode::CompoundAero => {
+                let net_for_aero = liquidate_to_usdc(
+                    day_revenue_usd,
+                    5_000_000.0,
+                    Bps::new(5).unwrap_or(Bps::ZERO),
+                    PoolKind::SlipstreamV3,
+                    &config.liquidation,
+                );
+                aero_balance += net_for_aero / aero_px;
+            }
+        }
+
+        series.push(DayResult {
+            day: current.day,
+            iso_date: current.day.to_iso(),
+            aero_balance,
+            usdc_claimed_cumulative: usdc_claimed,
+            day_revenue_usd,
+            annualized_apr_pct,
+            allocations,
+        });
+
+        prior_days.push(current.clone());
+    }
+
+    let metrics = compute_metrics(&series, aero_balance);
+    CompetitorResult {
+        id: config.id.clone(),
+        label: config.label.clone(),
+        metrics,
+        series,
+    }
+}
+
+/// Single pure, stateless entry point evaluating all competitors (Simulated + Observed)
+/// against immutable `FinalizedMarketDay` and `FinalizedVoterDay` facts.
+pub fn run_backtest(
+    market_days: &[FinalizedMarketDay],
+    voter_days: &BTreeMap<ObservedVoterId, Vec<FinalizedVoterDay>>,
+    request: &BacktestRequest,
+) -> Result<BacktestResult, BacktestError> {
+    if !request.initial_aero.is_finite() || request.initial_aero <= 0.0 {
+        return Err(BacktestError::NonPositiveInitialAero);
+    }
+    if request.competitors.is_empty() {
+        return Err(BacktestError::NoCompetitors);
+    }
+
+    let window: Vec<&FinalizedMarketDay> = market_days
+        .iter()
+        .filter(|d| request.start_day.is_none_or(|s| d.day >= s))
+        .filter(|d| request.end_day.is_none_or(|e| d.day <= e))
+        .collect();
+    if window.len() < 2 {
+        return Err(BacktestError::InsufficientHistory);
+    }
+
+    let start_day = window[1].day;
+    let end_day = window[window.len() - 1].day;
+
+    let competitors = request
+        .competitors
+        .iter()
+        .map(|spec| evaluate_competitor(&window, voter_days, spec, request))
+        .collect();
+
+    Ok(BacktestResult {
+        start_day,
+        end_day,
+        competitors,
+    })
+}
+
+fn evaluate_competitor(
+    window: &[&FinalizedMarketDay],
+    voter_days: &BTreeMap<ObservedVoterId, Vec<FinalizedVoterDay>>,
+    spec: &CompetitorSpec,
+    request: &BacktestRequest,
+) -> CompetitorResult {
+    let mut aero_balance = request.initial_aero;
+    let mut usdc_claimed = 0.0_f64;
+    let mut series = Vec::with_capacity(window.len().saturating_sub(1));
+
+    // Tranche state is only used by `CompetitorSpec::Simulated`.
+    let (tranche_count, cooldown_secs) = match spec {
+        CompetitorSpec::Simulated {
+            tranches,
+            cooldown_hours,
+            ..
+        } => (tranches.get(), i64::from(*cooldown_hours) * 3_600),
+        CompetitorSpec::Observed { .. } => (1, 0),
+    };
+    let first_ts = window[1].day.start_ts();
+    let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
+    let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
+        .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
+        .collect();
+
+    // Owned history slice for policy scoring (built incrementally, strictly < idx).
+    let mut prior_days: Vec<FinalizedMarketDay> = Vec::with_capacity(window.len());
+    prior_days.push(window[0].clone());
+
+    for (offset, &current) in window[1..].iter().enumerate() {
+        let idx = offset + 1;
+        let (allocations, include_dilution, observed_scale, compounding, protocol_fee) = match spec
+        {
+            CompetitorSpec::Simulated {
+                policy,
+                compounding,
+                protocol_fee,
+                ..
+            } => {
+                let target =
+                    normalize_weights(policy.vote(&prior_days, aero_balance, &request.liquidation));
+                let cur_ts = current.day.start_ts();
+                for t in 0..tranche_count {
+                    let can_rotate = tranche_weights[t].is_empty()
+                        || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs);
+                    if can_rotate && !target.is_empty() {
+                        tranche_weights[t] = target.clone();
+                        if idx > 1 || t == 0 {
+                            tranche_last_rebalance[t] = cur_ts;
+                        }
+                    }
+                }
+                let mut combined: BTreeMap<PoolId, f64> = BTreeMap::new();
+                for tw in &tranche_weights {
+                    for (pid, &w) in tw {
+                        *combined.entry(pid.clone()).or_insert(0.0) += w / (tranche_count as f64);
+                    }
+                }
+                (combined, true, None, *compounding, *protocol_fee)
+            }
+            CompetitorSpec::Observed {
+                voter,
+                compounding,
+                protocol_fee,
+                ..
+            } => {
+                let active_voter = voter_days
+                    .get(voter)
+                    .and_then(|list| list.iter().rev().find(|v| v.day <= current.day));
+                let (weights, observed_scale) = match active_voter {
+                    Some(v) => (v.weights.clone(), Some(v.total_allocated_aero)),
+                    None => (BTreeMap::new(), None),
+                };
+                (weights, false, observed_scale, *compounding, *protocol_fee)
+            }
+        };
+
+        let day_revenue_usd = match observed_scale {
+            Some(scale) if scale > 0.0 => {
+                // Settle slippage & claim gas at the observed autovoter's real on-chain scale
+                // (e.g. 53M AERO pooled vault), then scale net payout to the user's `aero_balance`.
+                let pooled_net = settle_day(
+                    current,
+                    &allocations,
+                    scale,
+                    false,
+                    &request.liquidation,
+                    protocol_fee,
+                );
+                pooled_net * (aero_balance / scale)
+            }
+            _ => settle_day(
+                current,
+                &allocations,
+                aero_balance,
+                include_dilution,
+                &request.liquidation,
+                protocol_fee,
+            ),
+        };
+
+        let annual_factor = HOURS_PER_YEAR / current.duration_hours.max(1.0);
+        let aero_px = current.aero_price_usd.max(1e-6);
+        let annualized_apr_pct =
+            (day_revenue_usd / (aero_balance * aero_px).max(1e-9)) * annual_factor * 100.0;
+
+        match compounding {
+            CompoundingMode::PayoutUsdc => {
+                usdc_claimed += day_revenue_usd;
+            }
+            CompoundingMode::CompoundAero => {
+                let net_for_aero = liquidate_to_usdc(
+                    day_revenue_usd,
+                    5_000_000.0,
+                    Bps::new(5).unwrap_or(Bps::ZERO),
+                    PoolKind::SlipstreamV3,
+                    &request.liquidation,
+                );
+                aero_balance += net_for_aero / aero_px;
+            }
+        }
+
+        series.push(DayResult {
+            day: current.day,
+            iso_date: current.day.to_iso(),
+            aero_balance,
+            usdc_claimed_cumulative: usdc_claimed,
+            day_revenue_usd,
+            annualized_apr_pct,
+            allocations,
+        });
+
+        prior_days.push(current.clone());
+    }
+
+    let metrics = compute_metrics(&series, aero_balance);
+    CompetitorResult {
+        id: spec.id().to_string(),
+        label: spec.label().to_string(),
+        metrics,
+        series,
+    }
+}
+
+fn compute_metrics(series: &[DayResult], final_aero_balance: f64) -> CompetitorMetrics {
+    if series.is_empty() {
+        return CompetitorMetrics {
+            realized_apr_pct: 0.0,
+            total_revenue_usd: 0.0,
+            final_aero_balance,
+            apr_volatility_pct: 0.0,
+            days_evaluated: 0,
+        };
+    }
+
+    let n = series.len() as f64;
+    let total_revenue_usd: f64 = series.iter().map(|d| d.day_revenue_usd).sum();
+    let realized_apr_pct = series.iter().map(|d| d.annualized_apr_pct).sum::<f64>() / n;
+    let variance = series
+        .iter()
+        .map(|d| (d.annualized_apr_pct - realized_apr_pct).powi(2))
+        .sum::<f64>()
+        / n;
+
+    CompetitorMetrics {
+        realized_apr_pct,
+        total_revenue_usd,
+        final_aero_balance,
+        apr_volatility_pct: variance.sqrt(),
+        days_evaluated: series.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::{
+        PoolDayFacts, PoolKind, ProtocolEra, RewardSource, SCHEMA_VERSION, TokenReward,
+    };
+    use crate::types::TokenId;
+
+    fn make_day(
+        iso: &str,
+        deep_rev_usd: f64,
+        thin_rev_usd: f64,
+        aero_px: f64,
+    ) -> FinalizedMarketDay {
+        let day = UtcDay::parse_iso(iso).unwrap();
+        let deep_pool = PoolId::parse("0x1111111111111111111111111111111111111111").unwrap();
+        let thin_pool = PoolId::parse("0x2222222222222222222222222222222222222222").unwrap();
+        let usdc = TokenId::parse("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+        let weth = TokenId::parse("0x4200000000000000000000000000000000000006").unwrap();
+        let laptop = TokenId::parse("0xb095274743941e953c746f9c228da9c18bb6ec29").unwrap();
+
+        FinalizedMarketDay {
+            schema_version: SCHEMA_VERSION,
+            day,
+            era: ProtocolEra::V3,
+            block_number: 55_000_000,
+            block_timestamp: day.end_ts() - 60,
+            duration_hours: 24.0,
+            aero_price_usd: aero_px,
+            token_quote_curves: BTreeMap::new(),
+            pools: vec![
+                PoolDayFacts {
+                    pool_id: deep_pool,
+                    gauge_id: None,
+                    symbol: "WETH / USDC (CL)".to_string(),
+                    token0: weth,
+                    token1: usdc.clone(),
+                    kind: PoolKind::SlipstreamV3,
+                    fee_tier: Bps::new(5).unwrap(),
+                    tvl_usd: 20_000_000.0,
+                    total_votes_aero: 1_000_000.0,
+                    gauge_cap_votes: None,
+                    rewards: vec![TokenReward {
+                        token: usdc.clone(),
+                        symbol: "USDC".to_string(),
+                        amount: deep_rev_usd,
+                        spot_price_usd: 1.0,
+                        source: RewardSource::TradingFee,
+                    }],
+                    substep_fees_usd: Vec::new(),
+                },
+                PoolDayFacts {
+                    pool_id: thin_pool,
+                    gauge_id: None,
+                    symbol: "LAPTOP / USDC (V2)".to_string(),
+                    token0: laptop.clone(),
+                    token1: usdc,
+                    kind: PoolKind::VolatileV2,
+                    fee_tier: Bps::new(30).unwrap(),
+                    tvl_usd: 1_000.0,
+                    total_votes_aero: 1_000_000.0,
+                    gauge_cap_votes: None,
+                    rewards: vec![TokenReward {
+                        token: laptop,
+                        symbol: "LAPTOP".to_string(),
+                        amount: thin_rev_usd,
+                        spot_price_usd: 1.0,
+                        source: RewardSource::BribeIncentive,
+                    }],
+                    substep_fees_usd: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn simulated_and_observed_competitors_use_identical_settlement_math() {
+        let days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50),
+            make_day("2026-11-02", 6_000.0, 100.0, 0.50),
+        ];
+        let deep_pool = days[0].pools[0].pool_id.clone();
+        let mut voter_days = BTreeMap::new();
+        voter_days.insert(
+            ObservedVoterId::FortyAcres,
+            vec![FinalizedVoterDay {
+                schema_version: SCHEMA_VERSION,
+                voter: ObservedVoterId::FortyAcres,
+                day: days[0].day,
+                era: ProtocolEra::V3,
+                block_number: days[0].block_number,
+                block_timestamp: days[0].block_timestamp,
+                total_allocated_aero: 100.0,
+                weights: BTreeMap::from([(deep_pool, 1.0)]),
+            }],
+        );
+
+        let req = BacktestRequest {
+            initial_aero: 100.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::default(),
+            competitors: vec![
+                CompetitorSpec::Simulated {
+                    id: "sim".to_string(),
+                    label: "Sim Top 1".to_string(),
+                    policy: StrategySpec::TrailingApr { top_n: 1 },
+                    tranches: NonZeroUsize::new(1).unwrap(),
+                    cooldown_hours: 24,
+                    compounding: CompoundingMode::PayoutUsdc,
+                    protocol_fee: Bps::ZERO,
+                },
+                CompetitorSpec::Observed {
+                    id: "obs".to_string(),
+                    label: "40acres".to_string(),
+                    voter: ObservedVoterId::FortyAcres,
+                    compounding: CompoundingMode::PayoutUsdc,
+                    protocol_fee: Bps::ZERO,
+                },
+            ],
+        };
+
+        let res = run_backtest(&days, &voter_days, &req).unwrap();
+        assert_eq!(res.competitors.len(), 2);
+        let sim_apr = res.competitors[0].metrics.realized_apr_pct;
+        let obs_apr = res.competitors[1].metrics.realized_apr_pct;
+        // Tiny 0.01% difference only from simulated marginal dilution (100 / 1,000,100 vs 100 / 1,000,000)
+        assert!(
+            (sim_apr - obs_apr).abs() < 0.1,
+            "expected near-identical APRs: sim={sim_apr:.4}, obs={obs_apr:.4}"
+        );
+    }
+
+    #[test]
+    fn zero_look_ahead_bias_mutating_future_day_does_not_alter_prior_allocations() {
+        let base_days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50),
+            make_day("2026-11-02", 5_000.0, 100.0, 0.50),
+            make_day("2026-11-03", 5_000.0, 100.0, 0.50),
+        ];
+        let mut mutated_days = base_days.clone();
+        // Massive spike on day 3 in thin_pool must NOT change day 2's allocations
+        mutated_days[2].pools[1].rewards[0].amount = 10_000_000.0;
+
+        let req = BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::default(),
+            competitors: vec![CompetitorSpec::Simulated {
+                id: "sim".to_string(),
+                label: "Post-Dilution".to_string(),
+                policy: StrategySpec::PostDilutionYield { top_n: 1 },
+                tranches: NonZeroUsize::new(1).unwrap(),
+                cooldown_hours: 24,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+            }],
+        };
+
+        let r1 = run_backtest(&base_days, &BTreeMap::new(), &req).unwrap();
+        let r2 = run_backtest(&mutated_days, &BTreeMap::new(), &req).unwrap();
+        assert_eq!(
+            r1.competitors[0].series[0].allocations,
+            r2.competitors[0].series[0].allocations
+        );
+    }
+
+    #[test]
+    fn observed_voter_carries_forward_active_allocations_across_unsampled_days() {
+        let days = vec![
+            make_day("2026-12-02", 5_000.0, 100.0, 0.50),
+            make_day("2026-12-03", 20_000.0, 100.0, 0.50), // unsampled spike day
+            make_day("2026-12-04", 25_000.0, 100.0, 0.50), // unsampled spike day
+        ];
+        let deep_pool = days[0].pools[0].pool_id.clone();
+        let mut voter_days = BTreeMap::new();
+        // Only anchored on Dec 2
+        voter_days.insert(
+            ObservedVoterId::FortyAcres,
+            vec![FinalizedVoterDay {
+                schema_version: SCHEMA_VERSION,
+                voter: ObservedVoterId::FortyAcres,
+                day: days[0].day,
+                era: ProtocolEra::V3,
+                block_number: days[0].block_number,
+                block_timestamp: days[0].block_timestamp,
+                total_allocated_aero: 10_000.0,
+                weights: BTreeMap::from([(deep_pool, 1.0)]),
+            }],
+        );
+
+        let req = BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            competitors: vec![CompetitorSpec::Observed {
+                id: "40a".to_string(),
+                label: "40acres".to_string(),
+                voter: ObservedVoterId::FortyAcres,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+            }],
+        };
+
+        let res = run_backtest(&days, &voter_days, &req).unwrap();
+        // Series covers Dec 3 and Dec 4 (2 days), capturing both unsampled spike days!
+        assert_eq!(res.competitors[0].series.len(), 2);
+        // 1% share of $20,000 + 1% share of $25,000 = $450.00
+        assert!((res.competitors[0].metrics.total_revenue_usd - 450.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gross_vs_net_liquidation_and_protocol_fee_recompute_purely_without_mutating_facts() {
+        let days = vec![
+            make_day("2026-09-09", 100.0, 50_000.0, 0.50),
+            make_day("2026-09-10", 100.0, 50_000.0, 0.50),
+        ];
+        let thin_pool = days[0].pools[1].pool_id.clone();
+        let mut voter_days = BTreeMap::new();
+        voter_days.insert(
+            ObservedVoterId::FortyAcres,
+            vec![FinalizedVoterDay {
+                schema_version: SCHEMA_VERSION,
+                voter: ObservedVoterId::FortyAcres,
+                day: days[0].day,
+                era: ProtocolEra::V3,
+                block_number: days[0].block_number,
+                block_timestamp: days[0].block_timestamp,
+                total_allocated_aero: 100_000.0,
+                weights: BTreeMap::from([(thin_pool, 1.0)]),
+            }],
+        );
+
+        let gross_req = BacktestRequest {
+            initial_aero: 100_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            competitors: vec![
+                CompetitorSpec::Observed {
+                    id: "zero_fee".to_string(),
+                    label: "0% fee".to_string(),
+                    voter: ObservedVoterId::FortyAcres,
+                    compounding: CompoundingMode::PayoutUsdc,
+                    protocol_fee: Bps::ZERO,
+                },
+                CompetitorSpec::Observed {
+                    id: "five_pct_fee".to_string(),
+                    label: "5% fee".to_string(),
+                    voter: ObservedVoterId::FortyAcres,
+                    compounding: CompoundingMode::PayoutUsdc,
+                    protocol_fee: Bps::new(500).unwrap(),
+                },
+            ],
+        };
+        let net_req = BacktestRequest {
+            liquidation: LiquidationModel::default(),
+            ..gross_req.clone()
+        };
+
+        let gross_res = run_backtest(&days, &voter_days, &gross_req).unwrap();
+        let net_res = run_backtest(&days, &voter_days, &net_req).unwrap();
+
+        // 10% share of $50k LAPTOP bribe = $5,000 gross, compressed to ~$454 net on $1,000 TVL
+        let gross_rev = gross_res.competitors[0].metrics.total_revenue_usd;
+        let fee_rev = gross_res.competitors[1].metrics.total_revenue_usd;
+        let net_rev = net_res.competitors[0].metrics.total_revenue_usd;
+        assert!((gross_rev - 5_000.0).abs() < 1e-6);
+        assert!((fee_rev - 4_750.0).abs() < 1e-6);
+        assert!(
+            net_rev < 500.0,
+            "expected severe AMM slippage on $1k TVL pool, got {net_rev:.2}"
+        );
+    }
+
+    #[test]
+    fn custom_voting_strategy_trait_and_closure_match_builtin_settlement() {
+        let days = vec![
+            make_day("2026-10-20", 1_000.0, 500.0, 0.50),
+            make_day("2026-10-21", 1_000.0, 500.0, 0.50),
+            make_day("2026-10-22", 1_000.0, 500.0, 0.50),
+        ];
+
+        struct AlwaysFirstPool;
+        impl VotingStrategy for AlwaysFirstPool {
+            fn vote(
+                &self,
+                history: &[FinalizedMarketDay],
+                _stake_aero: f64,
+                _liquidation: &LiquidationModel,
+            ) -> BTreeMap<PoolId, f64> {
+                history
+                    .last()
+                    .and_then(|d| d.pools.first())
+                    .map(|p| BTreeMap::from([(p.pool_id.clone(), 1.0)]))
+                    .unwrap_or_default()
+            }
+        }
+
+        let cfg = SimulatedConfig {
+            id: "custom_first".to_string(),
+            label: "Custom First Pool".to_string(),
+            initial_aero: 23_000.0,
+            start_day: None,
+            end_day: None,
+            tranches: NonZeroUsize::new(1).unwrap(),
+            cooldown_hours: 72,
+            compounding: CompoundingMode::PayoutUsdc,
+            protocol_fee: Bps::ZERO,
+            liquidation: LiquidationModel::default(),
+        };
+
+        let struct_res = evaluate_strategy(&days, &AlwaysFirstPool, &cfg).unwrap();
+        // Closure returning unnormalized weight `42.0` should auto-normalize to `1.0` and match identically.
+        let closure_strategy =
+            |history: &[FinalizedMarketDay], _stake: f64, _liq: &LiquidationModel| {
+                history
+                    .last()
+                    .and_then(|d| d.pools.first())
+                    .map(|p| BTreeMap::from([(p.pool_id.clone(), 42.0)]))
+                    .unwrap_or_default()
+            };
+        let closure_res = evaluate_strategy(&days, &closure_strategy, &cfg).unwrap();
+
+        assert_eq!(struct_res.metrics.days_evaluated, 2);
+        assert!(struct_res.metrics.total_revenue_usd > 0.0);
+        assert!(
+            (struct_res.metrics.total_revenue_usd - closure_res.metrics.total_revenue_usd).abs()
+                < 1e-9
+        );
+    }
+}

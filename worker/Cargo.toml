@@ -1,0 +1,19 @@
+[package]
+name = "wingman-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cloudflare Workers WASM API runtime for Wingman (saero-vote-strategy-engine)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+aero-autovoter-core = { path = "../core" }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+worker = "0.9"
+
+[lints]
+workspace = true
