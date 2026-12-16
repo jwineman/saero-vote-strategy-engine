@@ -5,9 +5,10 @@ mod cache;
 mod rpc;
 
 use crate::cache::{
-    REFRESH_MIN_COOLDOWN_SECS, WalletNftsResponse, get_cached_live_votes, get_cached_nft,
-    get_cached_wallet, load_compacted_history, load_v3_gauges, put_cached_live_votes,
-    put_cached_nft, put_cached_wallet, wallet_cache_ttl_secs,
+    REFRESH_MIN_COOLDOWN_SECS, WalletNftsResponse, cache_live_votes_in_memory,
+    get_cached_live_votes, get_cached_nft, get_cached_wallet, load_compacted_history,
+    load_raw_snapshot_bytes, load_v3_gauges, put_cached_nft, put_cached_wallet,
+    wallet_cache_ttl_secs, write_live_votes_to_kv,
 };
 use crate::rpc::{
     WorkerRpcPool, discover_wallet_saero_nfts, fetch_live_gauge_votes, fetch_live_nft_state,
@@ -34,6 +35,11 @@ use worker::{
 const ASSETS_BINDING: &str = "ASSETS";
 const MAX_BODY_BYTES: usize = 64 * 1024; // 64 KiB
 const MAX_COMPETITORS: usize = 16;
+const MAX_TRANCHES: usize = 14;
+const MAX_COOLDOWN_HOURS: u32 = 720;
+const MAX_TOP_N: usize = 100;
+const MAX_LOOKBACK_DAYS: usize = 365;
+const MAX_LOCK_DAYS: usize = 30;
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -87,8 +93,117 @@ fn now_unix_secs() -> u64 {
 
 fn apply_security_headers(headers: &mut Headers) {
     let _ = headers.set("X-Content-Type-Options", "nosniff");
+    let _ = headers.set("X-Frame-Options", "DENY");
     let _ = headers.set("Referrer-Policy", "no-referrer");
     let _ = headers.set("Cache-Control", "no-store");
+}
+
+fn sanitize_csv_field(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            ',' | '\r' | '\n' => ' ',
+            '"' => '\'',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.starts_with(['=', '+', '-', '@', '\t']) {
+        format!("'{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn validate_strategy_bounds(spec: &StrategySpec) -> std::result::Result<(), String> {
+    match *spec {
+        StrategySpec::TrailingApr { top_n }
+        | StrategySpec::PostDilutionYield { top_n }
+        | StrategySpec::LowBetaCore { top_n, .. } => {
+            if top_n == 0 || top_n > MAX_TOP_N {
+                return Err(format!("top_n must be between 1 and {MAX_TOP_N}"));
+            }
+        }
+        StrategySpec::PersistentOrganicFee {
+            top_n,
+            lookback_days,
+            ..
+        } => {
+            if top_n == 0 || top_n > MAX_TOP_N {
+                return Err(format!("top_n must be between 1 and {MAX_TOP_N}"));
+            }
+            if lookback_days == 0 || lookback_days > MAX_LOOKBACK_DAYS {
+                return Err(format!(
+                    "lookback_days must be between 1 and {MAX_LOOKBACK_DAYS}"
+                ));
+            }
+        }
+        StrategySpec::DefaultStrategy {
+            top_n,
+            lookback_days,
+            lock_days,
+            ..
+        } => {
+            if top_n == 0 || top_n > MAX_TOP_N {
+                return Err(format!("top_n must be between 1 and {MAX_TOP_N}"));
+            }
+            if lookback_days == 0 || lookback_days > MAX_LOOKBACK_DAYS {
+                return Err(format!(
+                    "lookback_days must be between 1 and {MAX_LOOKBACK_DAYS}"
+                ));
+            }
+            if lock_days == 0 || lock_days > MAX_LOCK_DAYS {
+                return Err(format!("lock_days must be between 1 and {MAX_LOCK_DAYS}"));
+            }
+        }
+        StrategySpec::WaterFillPersistent {
+            lookback_days,
+            lock_days,
+            max_pools,
+            ..
+        } => {
+            if lookback_days == 0 || lookback_days > MAX_LOOKBACK_DAYS {
+                return Err(format!(
+                    "lookback_days must be between 1 and {MAX_LOOKBACK_DAYS}"
+                ));
+            }
+            if lock_days == 0 || lock_days > MAX_LOCK_DAYS {
+                return Err(format!("lock_days must be between 1 and {MAX_LOCK_DAYS}"));
+            }
+            if max_pools == 0 || max_pools > MAX_TOP_N {
+                return Err(format!("max_pools must be between 1 and {MAX_TOP_N}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_backtest_bounds(req: &BacktestRequest) -> std::result::Result<(), String> {
+    if req.competitors.len() > MAX_COMPETITORS {
+        return Err(format!(
+            "at most {MAX_COMPETITORS} competitors are allowed per backtest"
+        ));
+    }
+    for comp in &req.competitors {
+        if let CompetitorSpec::Simulated {
+            tranches,
+            cooldown_hours,
+            policy,
+            ..
+        } = comp
+        {
+            if tranches.get() > MAX_TRANCHES {
+                return Err(format!("tranches must be <= {MAX_TRANCHES}"));
+            }
+            if *cooldown_hours == 0 || *cooldown_hours > MAX_COOLDOWN_HOURS {
+                return Err(format!(
+                    "cooldown_hours must be between 1 and {MAX_COOLDOWN_HOURS}"
+                ));
+            }
+            validate_strategy_bounds(policy)?;
+        }
+    }
+    Ok(())
 }
 
 fn json_ok<T: Serialize>(data: &T) -> Result<Response> {
@@ -176,8 +291,8 @@ fn query_param(req: &Request, key: &str) -> Option<String> {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let router = Router::new();
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let router = Router::with_data(ctx);
     router
         .get_async("/api/health", |_req, ctx| async move {
             let now = now_unix_secs();
@@ -229,23 +344,36 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             json_ok(&audit_anomalies(&history))
         })
         .get_async("/api/snapshot", |_req, ctx| async move {
-            let now = now_unix_secs();
-            let history = match load_compacted_history(&ctx.env, now).await {
-                Ok(h) => h,
+            let bytes = match load_raw_snapshot_bytes(&ctx.env).await {
+                Ok(b) => b,
                 Err(e) => return internal_error("/api/snapshot", "snapshot store unavailable", &e),
             };
-            let mut resp = Response::from_json(history.as_ref())?;
+            let mut resp = Response::from_bytes(bytes)?;
             apply_security_headers(resp.headers_mut());
             let _ = resp
                 .headers_mut()
-                .set("Cache-Control", "public, max-age=300");
+                .set("Content-Type", "application/json; charset=utf-8");
+            let _ = resp
+                .headers_mut()
+                .set("Cache-Control", "public, max-age=300, stale-while-revalidate=60");
             Ok(resp)
         })
         .get_async("/api/live-votes", |_req, ctx| async move {
             let now = now_unix_secs();
             let gauges = match load_v3_gauges(&ctx.env, now).await {
                 Ok(g) => g,
-                Err(_) => return json_ok(&serde_json::json!({ "as_of_ts": now, "votes": {} })),
+                Err(e) => {
+                    console_error!(
+                        "{}",
+                        serde_json::json!({
+                            "level": "error",
+                            "path": "/api/live-votes",
+                            "message": "failed to load v3 gauges from KV",
+                            "detail": e,
+                        })
+                    );
+                    return json_ok(&serde_json::json!({ "as_of_ts": now, "votes": {} }));
+                }
             };
             let votes = if gauges.is_empty() {
                 std::collections::HashMap::new()
@@ -253,11 +381,27 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 (*cached).clone()
             } else {
                 let rpc = WorkerRpcPool::from_env(&ctx.env);
-                if let Ok(fresh) = fetch_live_gauge_votes(&rpc, &gauges).await {
-                    let stored = put_cached_live_votes(&ctx.env, now, fresh).await;
-                    (*stored).clone()
-                } else {
-                    std::collections::HashMap::new()
+                match fetch_live_gauge_votes(&rpc, &gauges).await {
+                    Ok(fresh) => {
+                        let stored = cache_live_votes_in_memory(now, fresh.clone());
+                        let env_bg = ctx.env.clone();
+                        ctx.data.wait_until(async move {
+                            write_live_votes_to_kv(&env_bg, now, fresh).await;
+                        });
+                        (*stored).clone()
+                    }
+                    Err(e) => {
+                        console_error!(
+                            "{}",
+                            serde_json::json!({
+                                "level": "error",
+                                "path": "/api/live-votes",
+                                "message": "upstream live gauge vote fetch failed",
+                                "detail": e,
+                            })
+                        );
+                        std::collections::HashMap::new()
+                    }
                 }
             };
             json_ok(&serde_json::json!({ "as_of_ts": now, "votes": votes }))
@@ -267,11 +411,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 Ok(v) => v,
                 Err((status, msg)) => return json_error(status, msg),
             };
-            if bt_req.competitors.len() > MAX_COMPETITORS {
-                return json_error(
-                    400,
-                    format!("at most {MAX_COMPETITORS} competitors are allowed per backtest"),
-                );
+            if let Err(msg) = validate_backtest_bounds(&bt_req) {
+                return json_error(400, msg);
             }
             let now = now_unix_secs();
             let history = match load_compacted_history(&ctx.env, now).await {
@@ -315,7 +456,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                     "day,pool_id,symbol,kind,fee_tier_bps,tvl_usd,total_votes_aero,fee_usd,bribe_usd,latest_net_apr_pct,median_7d_net_apr_pct,apr_7d_stdev_pct,vote_flow_3d_pct,forty_acres_weight_pct,autopilot_weight_pct\n",
                 );
                 for r in &rows {
-                    let sym = r.symbol.replace(',', " ");
+                    let sym = sanitize_csv_field(&r.symbol);
                     let vf = r
                         .vote_flow_3d_pct
                         .map_or_else(String::new, |v| format!("{v:.2}"));
@@ -398,7 +539,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 nfts,
                 pool_symbols,
             };
-            put_cached_wallet(&ctx.env, &resp, ttl_secs).await;
+            let resp_bg = resp.clone();
+            let env_bg = ctx.env.clone();
+            ctx.data.wait_until(async move {
+                put_cached_wallet(&env_bg, &resp_bg, ttl_secs).await;
+            });
             json_ok(&resp)
         })
         .get_async("/api/nft/:token_id", |_req, ctx| async move {
@@ -417,7 +562,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             let gauges = load_v3_gauges(&ctx.env, now).await.unwrap_or_default();
             match fetch_live_nft_state(&rpc, &gauges, token_id, now).await {
                 Ok(nft) => {
-                    put_cached_nft(&ctx.env, now, &nft).await;
+                    let nft_bg = nft.clone();
+                    let env_bg = ctx.env.clone();
+                    ctx.data.wait_until(async move {
+                        put_cached_nft(&env_bg, now, &nft_bg).await;
+                    });
                     json_ok(&nft)
                 }
                 Err(e) => internal_error("/api/nft/:token_id", "NFT lookup failed", &e),
@@ -462,7 +611,12 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 if let Some(cached) = get_cached_live_votes(&ctx.env, now).await {
                     Some(cached)
                 } else if let Ok(fresh) = fetch_live_gauge_votes(&rpc, &gauges).await {
-                    Some(put_cached_live_votes(&ctx.env, now, fresh).await)
+                    let stored = cache_live_votes_in_memory(now, fresh.clone());
+                    let env_bg = ctx.env.clone();
+                    ctx.data.wait_until(async move {
+                        write_live_votes_to_kv(&env_bg, now, fresh).await;
+                    });
+                    Some(stored)
                 } else {
                     None
                 }
@@ -471,6 +625,9 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             };
 
             let spec = rec_req.strategy.unwrap_or_else(default_strategy);
+            if let Err(msg) = validate_strategy_bounds(&spec) {
+                return json_error(400, msg);
+            }
             let liquidation = rec_req.liquidation.unwrap_or_default();
 
             let voter_map = history.voter_days_by_id();
@@ -513,7 +670,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .or_else_any_method_async("/*catchall", |req, ctx| async move {
             let path = req.path();
             if path.starts_with("/api/") {
-                return json_error(404, format!("unknown API route: {path}"));
+                return json_error(404, "unknown API route");
             }
             match ctx.env.assets(ASSETS_BINDING) {
                 Ok(assets) => assets.fetch_request(req).await,

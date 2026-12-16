@@ -57,6 +57,21 @@ pub fn wallet_cache_ttl_secs(env: &Env) -> u64 {
         .unwrap_or(DEFAULT_WALLET_CACHE_TTL_SECS)
 }
 
+pub async fn load_raw_snapshot_bytes(env: &Env) -> Result<Vec<u8>, String> {
+    let kv = env
+        .kv(KV_BINDING)
+        .map_err(|e| format!("KV binding {KV_BINDING} missing: {e}"))?;
+    kv.get(SNAPSHOT_KV_KEY)
+        .bytes()
+        .await
+        .map_err(|e| format!("KV read failed for {SNAPSHOT_KV_KEY}: {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "Snapshot key '{SNAPSHOT_KV_KEY}' not found in KV. Run `npm run seed:cf -- --local` (or `--remote`)."
+            )
+        })
+}
+
 pub async fn load_compacted_history(
     env: &Env,
     now_u64: u64,
@@ -191,11 +206,21 @@ pub async fn get_cached_live_votes(env: &Env, now_u64: u64) -> Option<Rc<HashMap
     }
 }
 
-pub async fn put_cached_live_votes(
-    env: &Env,
+pub fn cache_live_votes_in_memory(
     now_u64: u64,
     votes: HashMap<PoolId, f64>,
 ) -> Rc<HashMap<PoolId, f64>> {
+    let rc = Rc::new(votes);
+    LIVE_VOTES_MEM.with(|cell| {
+        *cell.borrow_mut() = Some(MemEntry {
+            fetched_at: now_u64,
+            value: Rc::clone(&rc),
+        });
+    });
+    rc
+}
+
+pub async fn write_live_votes_to_kv(env: &Env, now_u64: u64, votes: HashMap<PoolId, f64>) {
     let payload = CachedLiveVotes {
         as_of_ts: now_u64,
         votes,
@@ -205,14 +230,6 @@ pub async fn put_cached_live_votes(
     {
         let _ = builder.expiration_ttl(LIVE_VOTES_TTL_SECS).execute().await;
     }
-    let rc = Rc::new(payload.votes);
-    LIVE_VOTES_MEM.with(|cell| {
-        *cell.borrow_mut() = Some(MemEntry {
-            fetched_at: now_u64,
-            value: Rc::clone(&rc),
-        });
-    });
-    rc
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
