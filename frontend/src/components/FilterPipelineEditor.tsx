@@ -4,10 +4,8 @@ import {
   Copy,
   Download,
   HelpCircle,
-  Play,
   Plus,
   RotateCcw,
-  Trash2,
   Upload,
 } from 'lucide-react';
 import { useState } from 'react';
@@ -24,7 +22,7 @@ import {
   type FilterStageKind,
   type StrategyFilter,
 } from '../engine/filters';
-import { FilterParamSignature } from './FilterParamSignature';
+import { FilterCodeModal } from './FilterCodeModal';
 
 interface FilterPipelineEditorProps {
   pipeline: FilterPipelineConfig;
@@ -56,8 +54,8 @@ export function FilterPipelineEditor({
   onResetAll,
   onSwitchPreset,
 }: FilterPipelineEditorProps) {
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [draftCode, setDraftCode] = useState<Record<string, string>>({});
+  const [modalTargetId, setModalTargetId] = useState<string | null>(null);
+  const [draftCode, setDraftCode] = useState<string>('');
   const [appliedId, setAppliedId] = useState<string | null>(null);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [showDocs, setShowDocs] = useState(false);
@@ -73,42 +71,42 @@ export function FilterPipelineEditor({
     }, 1500);
   };
 
-  const toggleExpand = (id: string, currentCode: string) => {
-    if (expandedId === id) {
-      setExpandedId(null);
-      return;
-    }
-    setDraftCode((prev) => ({ ...prev, [id]: currentCode }));
-    setExpandedId(id);
+  const openEditorModal = (id: string, currentCode: string) => {
+    setDraftCode(currentCode);
+    setModalTargetId(id);
   };
 
-  const applyFilterCode = (id: string) => {
+  const closeEditorModal = () => {
+    setModalTargetId(null);
+  };
+
+  const applyFilterCode = (id: string, nextCode: string) => {
     onChange((cur) => ({
       ...cur,
-      filters: cur.filters.map((f) => {
-        if (f.id !== id) return f;
-        const nextCode = draftCode[id] ?? f.code;
-        return { ...f, code: nextCode, enabled: true };
-      }),
+      filters: cur.filters.map((f) =>
+        f.id === id ? { ...f, code: nextCode, enabled: true } : f,
+      ),
     }));
     flashApplied(id);
+    setModalTargetId(null);
   };
 
-  const applyAllocatorCode = () => {
+  const applyAllocatorCode = (nextCode: string) => {
     onChange((cur) => ({
       ...cur,
       allocator: {
         ...cur.allocator,
-        code: draftCode['__allocator__'] ?? cur.allocator.code,
+        code: nextCode,
       },
     }));
     flashApplied('__allocator__');
+    setModalTargetId(null);
   };
 
   const resetSingleFilter = (id: string) => {
     const def = DEFAULT_FILTERS.find((d) => d.id === id);
     if (!def) return;
-    setDraftCode((prev) => ({ ...prev, [id]: def.code }));
+    setDraftCode(def.code);
     onChange((cur) => ({
       ...cur,
       filters: cur.filters.map((f) =>
@@ -122,7 +120,7 @@ export function FilterPipelineEditor({
       pipeline.allocator.preset === 'water_fill'
         ? DEFAULT_WATERFILL_CODE
         : DEFAULT_EQUAL_WEIGHT_CODE;
-    setDraftCode((prev) => ({ ...prev, __allocator__: def }));
+    setDraftCode(def);
     onChange((cur) => ({
       ...cur,
       allocator: { ...cur.allocator, code: def },
@@ -149,13 +147,12 @@ export function FilterPipelineEditor({
       ...cur,
       filters: [...cur.filters, newFilter],
     }));
-    setDraftCode((prev) => ({ ...prev, [id]: code }));
-    setExpandedId(id);
     setShowAddMenu(false);
+    openEditorModal(id, code);
   };
 
   const deleteFilter = (id: string) => {
-    if (expandedId === id) setExpandedId(null);
+    if (modalTargetId === id) setModalTargetId(null);
     onChange((cur) => ({
       ...cur,
       filters: cur.filters.filter((f) => f.id !== id),
@@ -175,15 +172,17 @@ export function FilterPipelineEditor({
       setImportError(null);
       setShowImport(false);
       setImportText('');
-      setExpandedId(null);
+      setModalTargetId(null);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const allocDirty = isAllocatorModified(pipeline.allocator);
-  const allocDraft =
-    draftCode['__allocator__'] ?? pipeline.allocator.code;
+  const activeModalFilter =
+    modalTargetId && modalTargetId !== '__allocator__'
+      ? (pipeline.filters.find((f) => f.id === modalTargetId) ?? null)
+      : null;
 
   return (
     <div className="flex flex-col gap-2.5">
@@ -237,8 +236,7 @@ export function FilterPipelineEditor({
           <button
             type="button"
             onClick={() => {
-              setExpandedId(null);
-              setDraftCode({});
+              setModalTargetId(null);
               onResetAll();
             }}
             title="Reset all Filters to Wingman V2 defaults"
@@ -249,7 +247,7 @@ export function FilterPipelineEditor({
         </div>
       </div>
 
-      {/* Inline filter execution error banner (visible right where the user edits) */}
+      {/* Inline filter execution error banner */}
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-2.5 py-2 font-mono text-[10px] leading-snug text-rose-200">
           {error}
@@ -301,7 +299,7 @@ export function FilterPipelineEditor({
         </div>
       )}
 
-      {/* Allocation Engine + editable allocator JS */}
+      {/* Allocation Engine + modal JS editor trigger */}
       <div className="flex flex-col gap-1.5 border-b border-slate-800/80 pb-2.5">
         <div className="flex items-center justify-between text-xs">
           <span className="font-medium text-slate-200">
@@ -312,27 +310,33 @@ export function FilterPipelineEditor({
           </span>
           <button
             type="button"
-            onClick={() => toggleExpand('__allocator__', pipeline.allocator.code)}
+            onClick={() =>
+              openEditorModal('__allocator__', pipeline.allocator.code)
+            }
+            title="Open Allocation Filter code editor"
             className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
-              expandedId === '__allocator__'
+              appliedId === '__allocator__'
                 ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-100'
             }`}
           >
-            <Code2 className="h-3 w-3" />
-            JS
+            {appliedId === '__allocator__' ? (
+              <>
+                <Check className="h-3 w-3" />
+                Saved
+              </>
+            ) : (
+              <>
+                <Code2 className="h-3 w-3" />
+                JS
+              </>
+            )}
           </button>
         </div>
         <div className="grid grid-cols-2 gap-1">
           <button
             type="button"
-            onClick={() => {
-              onSwitchPreset('equal_weight');
-              setDraftCode((prev) => ({
-                ...prev,
-                __allocator__: DEFAULT_EQUAL_WEIGHT_CODE,
-              }));
-            }}
+            onClick={() => onSwitchPreset('equal_weight')}
             className={`rounded py-1 text-[11px] font-medium transition ${
               pipeline.allocator.preset === 'equal_weight'
                 ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
@@ -343,13 +347,7 @@ export function FilterPipelineEditor({
           </button>
           <button
             type="button"
-            onClick={() => {
-              onSwitchPreset('water_fill');
-              setDraftCode((prev) => ({
-                ...prev,
-                __allocator__: DEFAULT_WATERFILL_CODE,
-              }));
-            }}
+            onClick={() => onSwitchPreset('water_fill')}
             className={`rounded py-1 text-[11px] font-medium transition ${
               pipeline.allocator.preset === 'water_fill'
                 ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
@@ -359,68 +357,12 @@ export function FilterPipelineEditor({
             WaterFill (250k+)
           </button>
         </div>
-
-        {expandedId === '__allocator__' && (
-          <div className="mt-1 flex flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950 p-2">
-            <FilterParamSignature fnName="allocate" params={['scored', 'ctx']} />
-            <textarea
-              rows={5}
-              spellCheck={false}
-              value={allocDraft}
-              onChange={(e) =>
-                setDraftCode((prev) => ({
-                  ...prev,
-                  __allocator__: e.target.value,
-                }))
-              }
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  applyAllocatorCode();
-                }
-              }}
-              className="w-full rounded border border-slate-800 bg-[#07090C] p-1.5 font-mono text-[11px] leading-relaxed text-emerald-200 focus:border-emerald-500 focus:outline-none"
-            />
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-[10px] text-slate-500">{'}'}</span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={resetAllocator}
-                  className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:text-slate-200"
-                >
-                  Reset
-                </button>
-                <button
-                  type="button"
-                  onClick={applyAllocatorCode}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-[10px] font-semibold text-slate-950 hover:bg-emerald-400"
-                >
-                  {appliedId === '__allocator__' ? (
-                    <>
-                      <Check className="h-2.5 w-2.5" />
-                      Applied
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-2.5 w-2.5" />
-                      Run
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Filter list */}
       <div className="flex flex-col gap-2">
         {pipeline.filters.map((filter) => {
-          const isOpen = expandedId === filter.id;
           const modified = isFilterModified(filter);
-          const draft = draftCode[filter.id] ?? filter.code;
-          const hasUnsaved = isOpen && draft !== filter.code;
 
           return (
             <div
@@ -473,151 +415,27 @@ export function FilterPipelineEditor({
 
                 <button
                   type="button"
-                  onClick={() => toggleExpand(filter.id, filter.code)}
-                  title="Edit filter JavaScript"
-                  className={`shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
-                    isOpen
+                  onClick={() => openEditorModal(filter.id, filter.code)}
+                  title="Open filter JavaScript editor"
+                  className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
+                    appliedId === filter.id
                       ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                      : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                      : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-100'
                   }`}
                 >
-                  <Code2 className="h-3 w-3" />
-                  JS
+                  {appliedId === filter.id ? (
+                    <>
+                      <Check className="h-3 w-3" />
+                      Saved
+                    </>
+                  ) : (
+                    <>
+                      <Code2 className="h-3 w-3" />
+                      JS
+                    </>
+                  )}
                 </button>
               </div>
-
-              {isOpen && (
-                <div className="mt-1 flex flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950 p-2">
-                  {!filter.builtIn && (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={filter.name}
-                        onChange={(e) =>
-                          onChange((cur) => ({
-                            ...cur,
-                            filters: cur.filters.map((f) =>
-                              f.id === filter.id
-                                ? { ...f, name: e.target.value }
-                                : f,
-                            ),
-                          }))
-                        }
-                        className="min-w-0 flex-1 rounded border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-100 focus:border-emerald-500 focus:outline-none"
-                        placeholder="Filter name"
-                      />
-                      <select
-                        value={filter.kind}
-                        onChange={(e) =>
-                          onChange((cur) => ({
-                            ...cur,
-                            filters: cur.filters.map((f) =>
-                              f.id === filter.id
-                                ? {
-                                    ...f,
-                                    kind: e.target.value as FilterStageKind,
-                                  }
-                                : f,
-                            ),
-                          }))
-                        }
-                        className="rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 focus:border-emerald-500 focus:outline-none"
-                      >
-                        <option value="gate">gate</option>
-                        <option value="score">score</option>
-                      </select>
-                    </div>
-                  )}
-
-                  <FilterParamSignature
-                    fnName="filter"
-                    params={
-                      filter.kind === 'gate'
-                        ? ['pool', 'ctx']
-                        : ['pool', 'score', 'ctx']
-                    }
-                  />
-                  <textarea
-                    rows={Math.min(10, Math.max(4, draft.split('\n').length + 1))}
-                    spellCheck={false}
-                    value={draft}
-                    onChange={(e) =>
-                      setDraftCode((prev) => ({
-                        ...prev,
-                        [filter.id]: e.target.value,
-                      }))
-                    }
-                    onKeyDown={(e) => {
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault();
-                        applyFilterCode(filter.id);
-                      }
-                      if (e.key === 'Tab') {
-                        e.preventDefault();
-                        const target = e.currentTarget;
-                        const start = target.selectionStart;
-                        const end = target.selectionEnd;
-                        const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
-                        setDraftCode((prev) => ({
-                          ...prev,
-                          [filter.id]: next,
-                        }));
-                        window.requestAnimationFrame(() => {
-                          target.selectionStart = target.selectionEnd =
-                            start + 2;
-                        });
-                      }
-                    }}
-                    className="w-full rounded border border-slate-800 bg-[#07090C] p-1.5 font-mono text-[11px] leading-relaxed text-emerald-200 focus:border-emerald-500 focus:outline-none"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {'}'} · ⌘/Ctrl+Enter
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {filter.builtIn ? (
-                        <button
-                          type="button"
-                          onClick={() => resetSingleFilter(filter.id)}
-                          className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:text-slate-200"
-                        >
-                          Reset
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => deleteFilter(filter.id)}
-                          className="inline-flex items-center gap-0.5 rounded border border-rose-500/30 px-2 py-0.5 text-[10px] text-rose-300 hover:bg-rose-950/40"
-                        >
-                          <Trash2 className="h-2.5 w-2.5" />
-                          Delete
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => applyFilterCode(filter.id)}
-                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold transition ${
-                          hasUnsaved
-                            ? 'bg-emerald-400 text-slate-950 ring-1 ring-emerald-300'
-                            : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-                        }`}
-                      >
-                        {appliedId === filter.id ? (
-                          <>
-                            <Check className="h-2.5 w-2.5" />
-                            Applied
-                          </>
-                        ) : (
-                          <>
-                            <Play className="h-2.5 w-2.5" />
-                            {filter.enabled ? 'Run' : 'Enable & Run'}
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
             </div>
           );
         })}
@@ -661,7 +479,7 @@ export function FilterPipelineEditor({
                     'gate',
                     'Custom Gate Filter',
                     'Return true to include pool.',
-                    'return true;',
+                    `// Config — return true to keep the pool, false to drop it\nconst minTvlUsd = 100_000;\n\nreturn pool.tvlUsd >= minTvlUsd;`,
                   )
                 }
                 className="rounded bg-slate-950 px-2 py-1 text-[10px] font-medium text-sky-300 hover:bg-slate-800"
@@ -675,7 +493,7 @@ export function FilterPipelineEditor({
                     'score',
                     'Custom Score Filter',
                     'Return updated pool score.',
-                    'return score;',
+                    `// Config — return the adjusted numeric score for this pool\nconst multiplier = 1.0;\n\nreturn score * multiplier;`,
                   )
                 }
                 className="rounded bg-slate-950 px-2 py-1 text-[10px] font-medium text-emerald-300 hover:bg-slate-800"
@@ -686,6 +504,101 @@ export function FilterPipelineEditor({
           </div>
         )}
       </div>
+
+      {/* Modal JS Code Editor — Allocation Filter */}
+      {modalTargetId === '__allocator__' && (
+        <FilterCodeModal
+          title={
+            pipeline.allocator.preset === 'water_fill'
+              ? 'Allocation Filter — WaterFill (250k+)'
+              : 'Allocation Filter — Equal-Weight'
+          }
+          description={
+            pipeline.allocator.preset === 'water_fill'
+              ? 'Distributes votes across top pools by concave vote-depth WaterFill to avoid self-dilution on large stacks.'
+              : 'Splits your voting power equally across the Top N highest-scoring pools.'
+          }
+          badge="allocator"
+          fnName="allocate"
+          params={['scored', 'ctx']}
+          code={draftCode}
+          originalCode={pipeline.allocator.code}
+          isModified={allocDirty}
+          isBuiltIn
+          isEnabled
+          error={error}
+          elapsedMs={elapsedMs}
+          loading={loading}
+          onChangeCode={setDraftCode}
+          onReset={resetAllocator}
+          onApplyAndRun={applyAllocatorCode}
+          onClose={closeEditorModal}
+        />
+      )}
+
+      {/* Modal JS Code Editor — Gate / Score Filter */}
+      {activeModalFilter && (
+        <FilterCodeModal
+          title={activeModalFilter.name}
+          description={activeModalFilter.description}
+          badge={activeModalFilter.kind}
+          fnName="filter"
+          params={
+            activeModalFilter.kind === 'gate'
+              ? ['pool', 'ctx']
+              : ['pool', 'score', 'ctx']
+          }
+          code={draftCode}
+          originalCode={activeModalFilter.code}
+          isModified={isFilterModified(activeModalFilter)}
+          isBuiltIn={activeModalFilter.builtIn}
+          isEnabled={activeModalFilter.enabled}
+          error={error}
+          elapsedMs={elapsedMs}
+          loading={loading}
+          onChangeCode={setDraftCode}
+          onRenameCustom={
+            activeModalFilter.builtIn
+              ? undefined
+              : (nextName) =>
+                  onChange((cur) => ({
+                    ...cur,
+                    filters: cur.filters.map((f) =>
+                      f.id === activeModalFilter.id
+                        ? { ...f, name: nextName }
+                        : f,
+                    ),
+                  }))
+          }
+          onChangeCustomKind={
+            activeModalFilter.builtIn
+              ? undefined
+              : (nextKind) =>
+                  onChange((cur) => ({
+                    ...cur,
+                    filters: cur.filters.map((f) =>
+                      f.id === activeModalFilter.id
+                        ? { ...f, kind: nextKind }
+                        : f,
+                    ),
+                  }))
+          }
+          onReset={
+            activeModalFilter.builtIn
+              ? () => resetSingleFilter(activeModalFilter.id)
+              : undefined
+          }
+          onDelete={
+            activeModalFilter.builtIn
+              ? undefined
+              : () => deleteFilter(activeModalFilter.id)
+          }
+          onApplyAndRun={(nextCode) =>
+            applyFilterCode(activeModalFilter.id, nextCode)
+          }
+          onClose={closeEditorModal}
+        />
+      )}
     </div>
   );
 }
