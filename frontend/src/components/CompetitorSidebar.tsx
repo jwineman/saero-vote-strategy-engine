@@ -1,7 +1,50 @@
 import { RefreshCw, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useBacktest } from '../state/BacktestProvider';
 import { getCompetitorColor } from '../types';
 import { FilterPipelineEditor } from './FilterPipelineEditor';
+
+function formatCommaNumber(raw: string): string {
+  // Strip everything except digits and at most one decimal point.
+  const cleaned = raw.replace(/[^0-9.]/g, '');
+  if (!cleaned) return '';
+  const dotIdx = cleaned.indexOf('.');
+  const intRaw = dotIdx === -1 ? cleaned : cleaned.slice(0, dotIdx);
+  const fracRaw =
+    dotIdx === -1 ? null : cleaned.slice(dotIdx + 1).replace(/\./g, '');
+  const intNormalized = intRaw.replace(/^0+(?=\d)/, '');
+  const intFormatted = intNormalized.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  if (fracRaw === null) return intFormatted;
+  return `${intFormatted || '0'}.${fracRaw}`;
+}
+
+function formatAeroValue(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '';
+  return value.toLocaleString('en-US', { maximumFractionDigits: 4 });
+}
+
+function countNumericChars(str: string, upto: number): number {
+  let count = 0;
+  for (let i = 0; i < Math.min(upto, str.length); i++) {
+    if ((str[i] >= '0' && str[i] <= '9') || str[i] === '.') count++;
+  }
+  return count;
+}
+
+function caretForNumericIndex(formatted: string, targetCount: number): number {
+  if (targetCount <= 0) return 0;
+  let seen = 0;
+  for (let i = 0; i < formatted.length; i++) {
+    if (
+      (formatted[i] >= '0' && formatted[i] <= '9') ||
+      formatted[i] === '.'
+    ) {
+      seen++;
+      if (seen >= targetCount) return i + 1;
+    }
+  }
+  return formatted.length;
+}
 
 export function CompetitorSidebar() {
   const { state, actions } = useBacktest();
@@ -15,6 +58,18 @@ export function CompetitorSidebar() {
     filterPipeline,
     wasmElapsedMs,
   } = state;
+
+  const [aeroText, setAeroText] = useState(() => formatAeroValue(initialAero));
+  const aeroInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const parsedCurrent = Number(aeroText.replace(/,/g, ''));
+    if (parsedCurrent !== initialAero) {
+      setAeroText(formatAeroValue(initialAero));
+    }
+    // Only sync when external initialAero state changes (e.g., wallet/NFT load).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialAero]);
 
   const primary = competitors.find((c) => c.kind === 'simulated');
   const topN =
@@ -60,15 +115,36 @@ export function CompetitorSidebar() {
           Initial Voting Power (sAERO)
         </span>
         <input
-          type="number"
-          min={1}
-          step="any"
-          value={initialAero}
+          ref={aeroInputRef}
+          type="text"
+          inputMode="decimal"
+          value={aeroText}
           onChange={(e) => {
-            const val = Number(e.target.value);
-            if (Number.isFinite(val) && val > 0) actions.setInitialAero(val);
+            const raw = e.target.value;
+            const caret = e.target.selectionStart ?? raw.length;
+            const numCharsBeforeCaret = countNumericChars(raw, caret);
+            const formatted = formatCommaNumber(raw);
+            setAeroText(formatted);
+
+            const parsed = Number(formatted.replace(/,/g, ''));
+            if (Number.isFinite(parsed) && parsed > 0) {
+              actions.setInitialAero(parsed);
+            }
+
+            window.requestAnimationFrame(() => {
+              const el = aeroInputRef.current;
+              if (!el || document.activeElement !== el) return;
+              const nextCaret = caretForNumericIndex(
+                formatted,
+                numCharsBeforeCaret,
+              );
+              el.setSelectionRange(nextCaret, nextCaret);
+            });
           }}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none"
+          onBlur={() => {
+            setAeroText(formatAeroValue(initialAero));
+          }}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
         />
       </label>
 
