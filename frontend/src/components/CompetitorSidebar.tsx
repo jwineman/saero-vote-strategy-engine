@@ -1,104 +1,33 @@
 import { RefreshCw, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { useBacktest } from '../state/BacktestProvider';
-import {
-  DEFAULT_STRATEGY,
-  DEFAULT_WATERFILL_STRATEGY,
-  getCompetitorColor,
-  recommendedScaleParams,
-} from '../types';
+import { getCompetitorColor } from '../types';
+import { FilterPipelineEditor } from './FilterPipelineEditor';
 
 export function CompetitorSidebar() {
   const { state, actions } = useBacktest();
-  const { initialAero, competitors, liquidation, health, audit, loading } =
-    state;
+  const {
+    initialAero,
+    competitors,
+    liquidation,
+    health,
+    audit,
+    loading,
+    filterPipeline,
+    wasmElapsedMs,
+  } = state;
 
   const primary = competitors.find((c) => c.kind === 'simulated');
-  const policy =
-    primary &&
-    (primary.policy.kind === 'default_strategy' ||
-      primary.policy.kind === 'water_fill_persistent')
-      ? primary.policy
-      : null;
+  const topN =
+    primary && primary.policy.kind === 'default_strategy'
+      ? primary.policy.top_n
+      : 3;
 
-  const updateSharedLevers = (patch: {
-    lookback_days?: number;
-    apr_cap_pct?: number;
-    vol_penalty?: number;
-    vote_flow_beta?: number;
-    vote_flow_7d_inflow_beta?: number;
-    calendar_stock_haircut?: number;
-    lock_days?: number;
-    min_tvl_usd?: number;
-    min_votes_aero?: number;
-  }) => {
-    actions.updatePrimaryStrategy((cur) => {
-      if (
-        cur.policy.kind !== 'default_strategy' &&
-        cur.policy.kind !== 'water_fill_persistent'
-      ) {
-        return cur;
-      }
-      return {
-        ...cur,
-        policy: { ...cur.policy, ...patch },
-      };
-    });
-  };
-
-  const updateTopN = (top_n: number) => {
+  const updateTopN = (nextTopN: number) => {
     actions.updatePrimaryStrategy((cur) => {
       if (cur.policy.kind !== 'default_strategy') return cur;
       return {
         ...cur,
-        policy: { ...cur.policy, top_n },
-      };
-    });
-  };
-
-  const switchAllocationMode = (
-    mode: 'default_strategy' | 'water_fill_persistent',
-  ) => {
-    actions.updatePrimaryStrategy((cur) => {
-      if (cur.policy.kind === mode) return cur;
-      const shared =
-        cur.policy.kind === 'default_strategy' ||
-        cur.policy.kind === 'water_fill_persistent'
-          ? {
-              lookback_days: cur.policy.lookback_days,
-              apr_cap_pct: cur.policy.apr_cap_pct,
-              vol_penalty: cur.policy.vol_penalty,
-              vote_flow_beta: cur.policy.vote_flow_beta,
-              vote_flow_7d_inflow_beta:
-                cur.policy.vote_flow_7d_inflow_beta ?? 0.15,
-              calendar_stock_haircut: cur.policy.calendar_stock_haircut ?? 0.5,
-              lock_days: cur.policy.lock_days ?? 3,
-              min_tvl_usd: cur.policy.min_tvl_usd,
-              min_votes_aero: cur.policy.min_votes_aero,
-            }
-          : {};
-      if (mode === 'water_fill_persistent') {
-        return {
-          ...cur,
-          policy: {
-            ...(DEFAULT_WATERFILL_STRATEGY as Extract<
-              typeof cur.policy,
-              { kind: 'water_fill_persistent' }
-            >),
-            ...shared,
-          },
-        };
-      }
-      const { top_n } = recommendedScaleParams(initialAero);
-      return {
-        ...cur,
-        policy: {
-          ...(DEFAULT_STRATEGY as Extract<
-            typeof cur.policy,
-            { kind: 'default_strategy' }
-          >),
-          ...shared,
-          top_n,
-        },
+        policy: { ...cur.policy, top_n: nextTopN },
       };
     });
   };
@@ -175,56 +104,14 @@ export function CompetitorSidebar() {
         </ul>
       </div>
 
-      {/* Human-Readable Strategy Levers & Impact */}
-      {primary && policy && (
+      {/* Editable JS Flightplan Filters (Local WASM) */}
+      {primary && (
         <div className="flex flex-col gap-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-emerald-400">
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              Flightplan Levers &amp; Impact
+              Flightplan Filters
             </div>
-          </div>
-
-          {/* Allocation engine: Equal-Weight vs Capped KKT WaterFill */}
-          <div className="flex flex-col gap-1.5 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                Allocation Engine
-              </span>
-              <span className="font-mono text-[11px] text-emerald-300">
-                {policy.kind === 'water_fill_persistent'
-                  ? 'Capped WaterFill'
-                  : 'Equal-Weight'}
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-1">
-              <button
-                type="button"
-                onClick={() => switchAllocationMode('default_strategy')}
-                className={`rounded py-1 text-[11px] font-medium transition ${
-                  policy.kind === 'default_strategy'
-                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Equal-Weight
-              </button>
-              <button
-                type="button"
-                onClick={() => switchAllocationMode('water_fill_persistent')}
-                className={`rounded py-1 text-[11px] font-medium transition ${
-                  policy.kind === 'water_fill_persistent'
-                    ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
-                    : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                WaterFill (250k+)
-              </button>
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Equal-Weight excels for single NFTs; Capped KKT WaterFill weights
-              by pool vote depth for 250k+ fleets (~30% fewer pools, top Sharpe).
-            </p>
           </div>
 
           {/* Auto-Scale by stack size */}
@@ -243,8 +130,8 @@ export function CompetitorSidebar() {
             <p className="text-[11px] leading-snug text-slate-400">
               Automatically sets{' '}
               <span className="font-mono text-emerald-300">
-                {policy.kind === 'default_strategy'
-                  ? `Top ${policy.top_n} · ${primary.tranches}T`
+                {filterPipeline.allocator.preset === 'equal_weight'
+                  ? `Top ${topN} · ${primary.tranches}T`
                   : `WaterFill · ${primary.tranches}T`}
               </span>{' '}
               for your active voting power (Top 1·1T under 6k, Top 2·1T under
@@ -253,14 +140,14 @@ export function CompetitorSidebar() {
           </label>
 
           {/* Pools per vote (Equal-Weight mode only) */}
-          {policy.kind === 'default_strategy' && (
+          {filterPipeline.allocator.preset === 'equal_weight' && (
             <div className="flex flex-col gap-1.5 border-b border-slate-800/80 pb-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium text-slate-200">
                   Pools per Vote
                 </span>
                 <span className="font-mono text-[11px] text-emerald-300">
-                  Top {policy.top_n}
+                  Top {topN}
                 </span>
               </div>
               <div className="grid grid-cols-7 gap-1">
@@ -273,7 +160,7 @@ export function CompetitorSidebar() {
                       updateTopN(n);
                     }}
                     className={`rounded py-1 text-[11px] font-medium transition ${
-                      policy.top_n === n
+                      topN === n
                         ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
                         : 'bg-slate-900 text-slate-400 hover:text-slate-200'
                     }`}
@@ -289,126 +176,16 @@ export function CompetitorSidebar() {
             </div>
           )}
 
-          {/* Spike-capped 7d median */}
-          <label className="flex cursor-pointer flex-col gap-1 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                7-Day Spike-Capped Median (40%)
-              </span>
-              <input
-                type="checkbox"
-                checked={policy.lookback_days > 1}
-                onChange={(e) =>
-                  updateSharedLevers({
-                    lookback_days: e.target.checked ? 7 : 1,
-                    apr_cap_pct: e.target.checked ? 40 : 0,
-                  })
-                }
-                className="h-4 w-4 accent-emerald-500"
-              />
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Caps daily APR at 40% and uses a 7-day median so 1-day spikes and
-              late-stage Q5 bubbles don&apos;t trap votes in a 72h hangover.
-            </p>
-          </label>
-
-          {/* Wall-Street Equity Calendar */}
-          <label className="flex cursor-pointer flex-col gap-1 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                Wall-Street Equity Calendar
-              </span>
-              <input
-                type="checkbox"
-                checked={(policy.calendar_stock_haircut ?? 0.5) > 0}
-                onChange={(e) =>
-                  updateSharedLevers({
-                    calendar_stock_haircut: e.target.checked ? 0.5 : 0,
-                  })
-                }
-                className="h-4 w-4 accent-emerald-500"
-              />
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Scores tokenized US-stock pools (*c) on Mon–Fri medians and trims
-              them entering Sat/Sun lockups (when equity fees drop −10% to −16%).
-            </p>
-          </label>
-
-          {/* Volatility penalty */}
-          <label className="flex cursor-pointer flex-col gap-1 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                Volatility Penalty
-              </span>
-              <input
-                type="checkbox"
-                checked={policy.vol_penalty > 0}
-                onChange={(e) =>
-                  updateSharedLevers({
-                    vol_penalty: e.target.checked ? 0.25 : 0,
-                  })
-                }
-                className="h-4 w-4 accent-emerald-500"
-              />
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Subtracts 0.25× standard deviation from each pool&apos;s score,
-              cutting daily APR swings roughly in half.
-            </p>
-          </label>
-
-          {/* Vote-flow crowding fade */}
-          <label className="flex cursor-pointer flex-col gap-1 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                Crowding Fade (3d + 7d Inflow)
-              </span>
-              <input
-                type="checkbox"
-                checked={
-                  policy.vote_flow_beta > 0 ||
-                  (policy.vote_flow_7d_inflow_beta ?? 0.15) > 0
-                }
-                onChange={(e) =>
-                  updateSharedLevers({
-                    vote_flow_beta: e.target.checked ? 0.2 : 0,
-                    vote_flow_7d_inflow_beta: e.target.checked ? 0.15 : 0,
-                  })
-                }
-                className="h-4 w-4 accent-emerald-500"
-              />
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Fades 3d vote surges and guards against 7d crowding inflows
-              without over-boosting dying outflow gauges.
-            </p>
-          </label>
-
-          {/* Liquidity & depth guard */}
-          <label className="flex cursor-pointer flex-col gap-1 border-b border-slate-800/80 pb-2.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-slate-200">
-                Liquidity &amp; Depth Floor
-              </span>
-              <input
-                type="checkbox"
-                checked={policy.min_tvl_usd > 0}
-                onChange={(e) =>
-                  updateSharedLevers({
-                    min_tvl_usd: e.target.checked ? 50_000 : 0,
-                    min_votes_aero: e.target.checked ? 200_000 : 0,
-                  })
-                }
-                className="h-4 w-4 accent-emerald-500"
-              />
-            </div>
-            <p className="text-[11px] leading-snug text-slate-400">
-              Requires ≥$50k TVL and ≥200k votes so illiquid microcap bribe
-              traps and slippage don&apos;t erode payouts.
-            </p>
-          </label>
+          {/* Editable JS Filter Pipeline */}
+          <FilterPipelineEditor
+            pipeline={filterPipeline}
+            elapsedMs={wasmElapsedMs}
+            loading={loading}
+            error={state.error}
+            onChange={actions.updateFilterPipeline}
+            onResetAll={actions.resetFilterPipeline}
+            onSwitchPreset={actions.switchAllocatorPreset}
+          />
 
           {/* Tranche rotation */}
           <div className="flex flex-col gap-1 border-b border-slate-800/80 pb-2.5">

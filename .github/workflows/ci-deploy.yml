@@ -43,8 +43,10 @@ jobs:
       - name: Run Clippy lints
         run: cargo clippy --locked --workspace --all-targets -- -D unused_must_use -D clippy::correctness -D clippy::suspicious
 
-      - name: Check Worker WASM target
-        run: cargo check --locked -p wingman-worker --target wasm32-unknown-unknown
+      - name: Check Worker & Browser WASM targets
+        run: |
+          cargo check --locked -p wingman-worker --target wasm32-unknown-unknown
+          cargo check --locked -p wingman-wasm --target wasm32-unknown-unknown
 
       - name: Run Rust workspace tests
         run: cargo test --locked --workspace
@@ -150,6 +152,11 @@ jobs:
 
       - name: Install root deploy dependencies
         run: npm ci
+
+      - name: Build browser WASM strategy engine
+        run: |
+          cargo build --locked --release -p wingman-wasm --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/wingman_wasm.wasm frontend/dist/wingman_wasm.wasm
 
       - name: Build Worker and deploy to Cloudflare Production
         env:

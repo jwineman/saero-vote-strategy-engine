@@ -2,6 +2,7 @@ target/
 node_modules/
 frontend/node_modules/
 frontend/dist/
+frontend/public/wingman_wasm.wasm
 worker/build/
 .wrangler/
 *.tsbuildinfo

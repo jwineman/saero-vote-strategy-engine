@@ -129,6 +129,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/pools", get(pools))
         .route("/api/audit", get(audit))
+        .route("/api/snapshot", get(snapshot))
+        .route("/api/live-votes", get(live_votes))
         .route("/api/backtest", post(backtest))
         .route("/api/wallet/{address}/nfts", get(wallet_nfts))
         .route("/api/nft/{token_id}", get(single_nft))
@@ -185,6 +187,45 @@ async fn audit(State(state): State<AppState>) -> Result<Json<AuditReport>, ApiEr
         .load_compacted()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(audit_anomalies(&history)))
+}
+
+async fn snapshot(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let path = state.data_dir.join("index").join("compacted_v1.json");
+    let raw = std::fs::read_to_string(&path).map_err(|e| {
+        ApiError::Internal(format!(
+            "failed to read compacted snapshot {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        raw,
+    )
+        .into_response())
+}
+
+async fn live_votes(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let gauges = load_v3_gauges(&state.data_dir).unwrap_or_default();
+    let votes = if !gauges.is_empty()
+        && let Ok(rpc) = RpcPool::new(resolve_rpc_pool())
+    {
+        fetch_live_gauge_votes(&rpc, &gauges)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    Ok(Json(serde_json::json!({
+        "as_of_ts": now_ts,
+        "votes": votes,
+    })))
 }
 
 async fn backtest(

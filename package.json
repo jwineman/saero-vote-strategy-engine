@@ -4,13 +4,14 @@
   "private": true,
   "description": "Wingman — sAERO vote strategy backtest engine & Cloudflare Workers deployment",
   "scripts": {
+    "build:wasm": "cargo build --release -p wingman-wasm --target wasm32-unknown-unknown && mkdir -p frontend/public && cp target/wasm32-unknown-unknown/release/wingman_wasm.wasm frontend/public/wingman_wasm.wasm",
     "build:frontend": "npm --prefix frontend run build",
     "build:worker": "cd worker && worker-build --release",
-    "build:cf": "npm run build:frontend && npm run build:worker",
+    "build:cf": "npm run build:wasm && npm run build:frontend && npm run build:worker",
     "dev:cli": "cargo run -p aero-autovoter-cli -- serve",
-    "dev:cf": "npm run build:frontend && node scripts/run-wrangler.mjs dev",
+    "dev:cf": "npm run build:wasm && npm run build:frontend && node scripts/run-wrangler.mjs dev",
     "seed:cf": "node scripts/seed-cf.mjs",
-    "deploy:cf": "npm run build:frontend && node scripts/run-wrangler.mjs deploy"
+    "deploy:cf": "npm run build:wasm && npm run build:frontend && node scripts/run-wrangler.mjs deploy"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

@@ -269,7 +269,8 @@ fn sample_stdev_f64(vals: &[f64]) -> f64 {
     var.max(0.0).sqrt()
 }
 
-fn net_pool_revenue_for_share(
+#[must_use]
+pub fn net_pool_revenue_for_share(
     pool: &PoolDayFacts,
     vote_share: f64,
     token_tvls: &HashMap<TokenId, f64>,
@@ -937,18 +938,20 @@ pub struct VoteRecommendation {
     pub rejected_spikes: Vec<RejectedPoolRow>,
 }
 
-/// Computes a rich, manual-entry-ready `VoteRecommendation` for a given `stake_aero`
-/// and optional `current_allocations` (`PoolId -> allocated AERO`), optionally overriding
-/// the latest day's pool vote totals with live on-chain `totalSupply()` reads.
+/// Computes a rich, manual-entry-ready `VoteRecommendation` for any [`VotingStrategy`]
+/// implementation (built-in `StrategySpec`, Rust closure, or browser WASM JS Filter pipeline).
+#[allow(clippy::too_many_arguments)]
 #[must_use]
-pub fn build_vote_recommendation(
+pub fn build_vote_recommendation_with_strategy(
     history: &[FinalizedMarketDay],
     live_votes: Option<&HashMap<PoolId, f64>>,
-    spec: &StrategySpec,
+    strategy: &dyn VotingStrategy,
+    display_spec: &StrategySpec,
     stake_aero: f64,
     current_allocations: &BTreeMap<PoolId, f64>,
     liquidation: &LiquidationModel,
     observed_40a_apr_pct: Option<f64>,
+    lock_days_override: Option<usize>,
 ) -> Option<VoteRecommendation> {
     let latest_orig = history.last()?;
     if latest_orig.pools.is_empty() || stake_aero <= 0.0 {
@@ -975,7 +978,7 @@ pub fn build_vote_recommendation(
     };
 
     let latest = patched_history.last()?;
-    let raw_weights = recommend_weights(&patched_history, spec, stake_aero, liquidation);
+    let raw_weights = normalize_weights(strategy.vote(&patched_history, stake_aero, liquidation));
     let target_ints = weights_to_integer_pct(&raw_weights);
     let current_ints = weights_to_integer_pct(current_allocations);
 
@@ -1004,7 +1007,7 @@ pub fn build_vote_recommendation(
     } else {
         HashMap::new()
     };
-    let (lock_days, stock_haircut) = match *spec {
+    let (spec_lock_days, stock_haircut) = match *display_spec {
         StrategySpec::DefaultStrategy {
             lock_days,
             calendar_stock_haircut,
@@ -1017,6 +1020,7 @@ pub fn build_vote_recommendation(
         } => (lock_days.max(1), calendar_stock_haircut),
         _ => (3, 0.0),
     };
+    let lock_days = lock_days_override.unwrap_or(spec_lock_days).max(1);
     let (_, weekend_days_in_lockup) = forward_lockup_calendar(latest.day, lock_days);
 
     let annual_factor = HOURS_PER_YEAR / latest.duration_hours.max(1.0);
@@ -1161,7 +1165,7 @@ pub fn build_vote_recommendation(
     }
 
     // Surface top 5 rejected high-headline-APR pools so voters see what traps were avoided.
-    let (min_tvl, min_votes) = match *spec {
+    let (min_tvl, min_votes) = match *display_spec {
         StrategySpec::DefaultStrategy {
             min_tvl_usd,
             min_votes_aero,
@@ -1233,7 +1237,7 @@ pub fn build_vote_recommendation(
             } else if est_net > med_7d * 1.4 {
                 format!("1d fee spike (7d med {:.1}%)", med_7d)
             } else {
-                "Higher volatility / lower risk-adjusted score".to_string()
+                "Filtered / lower score in active pipeline".to_string()
             };
             Some(RejectedPoolRow {
                 pool_id: p.pool_id.clone(),
@@ -1257,7 +1261,7 @@ pub fn build_vote_recommendation(
         aero_price_usd: aero_px,
         stake_aero,
         stake_usd,
-        strategy: spec.clone(),
+        strategy: display_spec.clone(),
         used_live_votes,
         lock_days,
         weekend_days_in_lockup,
@@ -1270,6 +1274,32 @@ pub fn build_vote_recommendation(
         exit_pools,
         rejected_spikes,
     })
+}
+
+/// Computes a rich, manual-entry-ready `VoteRecommendation` for a given `stake_aero`
+/// and optional `current_allocations` (`PoolId -> allocated AERO`), optionally overriding
+/// the latest day's pool vote totals with live on-chain `totalSupply()` reads.
+#[must_use]
+pub fn build_vote_recommendation(
+    history: &[FinalizedMarketDay],
+    live_votes: Option<&HashMap<PoolId, f64>>,
+    spec: &StrategySpec,
+    stake_aero: f64,
+    current_allocations: &BTreeMap<PoolId, f64>,
+    liquidation: &LiquidationModel,
+    observed_40a_apr_pct: Option<f64>,
+) -> Option<VoteRecommendation> {
+    build_vote_recommendation_with_strategy(
+        history,
+        live_votes,
+        spec,
+        spec,
+        stake_aero,
+        current_allocations,
+        liquidation,
+        observed_40a_apr_pct,
+        None,
+    )
 }
 
 /// Engineered pool-day row for the `Backtest & Mine` signal explorer and CSV export.

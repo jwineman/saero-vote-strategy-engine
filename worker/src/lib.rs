@@ -228,6 +228,40 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             };
             json_ok(&audit_anomalies(&history))
         })
+        .get_async("/api/snapshot", |_req, ctx| async move {
+            let now = now_unix_secs();
+            let history = match load_compacted_history(&ctx.env, now).await {
+                Ok(h) => h,
+                Err(e) => return internal_error("/api/snapshot", "snapshot store unavailable", &e),
+            };
+            let mut resp = Response::from_json(history.as_ref())?;
+            apply_security_headers(resp.headers_mut());
+            let _ = resp
+                .headers_mut()
+                .set("Cache-Control", "public, max-age=300");
+            Ok(resp)
+        })
+        .get_async("/api/live-votes", |_req, ctx| async move {
+            let now = now_unix_secs();
+            let gauges = match load_v3_gauges(&ctx.env, now).await {
+                Ok(g) => g,
+                Err(_) => return json_ok(&serde_json::json!({ "as_of_ts": now, "votes": {} })),
+            };
+            let votes = if gauges.is_empty() {
+                std::collections::HashMap::new()
+            } else if let Some(cached) = get_cached_live_votes(&ctx.env, now).await {
+                (*cached).clone()
+            } else {
+                let rpc = WorkerRpcPool::from_env(&ctx.env);
+                if let Ok(fresh) = fetch_live_gauge_votes(&rpc, &gauges).await {
+                    let stored = put_cached_live_votes(&ctx.env, now, fresh).await;
+                    (*stored).clone()
+                } else {
+                    std::collections::HashMap::new()
+                }
+            };
+            json_ok(&serde_json::json!({ "as_of_ts": now, "votes": votes }))
+        })
         .post_async("/api/backtest", |req, ctx| async move {
             let bt_req: BacktestRequest = match read_bounded_json(req).await {
                 Ok(v) => v,
