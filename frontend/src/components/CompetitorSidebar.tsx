@@ -95,7 +95,7 @@ export function CompetitorSidebar() {
             Flightplan Controls
           </h2>
           <p className="text-xs text-slate-400">
-            Wingman vs. 40acres &amp; Autopilot
+            Wingman vs 40acres vs Autopilot
           </p>
         </div>
         <button
