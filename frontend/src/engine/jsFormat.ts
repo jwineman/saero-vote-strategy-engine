@@ -296,3 +296,194 @@ export function applyAutoIndentNewline(
     selectionEnd: caret,
   };
 }
+
+export type HighlightTokenKind =
+  | 'comment'
+  | 'string'
+  | 'number'
+  | 'keyword'
+  | 'boolean'
+  | 'param_pool'
+  | 'param_score'
+  | 'param_ctx'
+  | 'param_scored'
+  | 'property'
+  | 'builtin'
+  | 'operator'
+  | 'plain';
+
+export interface HighlightToken {
+  kind: HighlightTokenKind;
+  text: string;
+}
+
+const JS_KEYWORDS = new Set([
+  'const',
+  'let',
+  'var',
+  'return',
+  'if',
+  'else',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'case',
+  'default',
+  'break',
+  'continue',
+  'function',
+  'new',
+  'typeof',
+  'in',
+  'of',
+  'try',
+  'catch',
+  'finally',
+  'throw',
+]);
+
+const JS_BOOLEANS = new Set(['true', 'false', 'null', 'undefined']);
+
+const JS_BUILTINS = new Set([
+  'Math',
+  'Number',
+  'Object',
+  'Array',
+  'String',
+  'Boolean',
+  'Infinity',
+  'NaN',
+]);
+
+/**
+ * Single-pass zero-dependency JS tokenizer for syntax highlighting in the modal editor.
+ * Concatenating all returned `token.text` values reproduces `source` byte-for-byte.
+ */
+export function tokenizeJs(source: string): HighlightToken[] {
+  const tokens: HighlightToken[] = [];
+  const n = source.length;
+  let i = 0;
+  let afterDot = false;
+
+  const push = (kind: HighlightTokenKind, text: string) => {
+    if (!text) return;
+    const prev = tokens[tokens.length - 1];
+    if (prev && prev.kind === kind) {
+      prev.text += text;
+    } else {
+      tokens.push({ kind, text });
+    }
+  };
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      let j = i + 2;
+      while (j < n && source[j] !== '\n') j++;
+      push('comment', source.slice(i, j));
+      i = j;
+      afterDot = false;
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      let j = i + 2;
+      while (j < n && !(source[j] === '*' && source[j + 1] === '/')) j++;
+      j = Math.min(n, j + 2);
+      push('comment', source.slice(i, j));
+      i = j;
+      afterDot = false;
+      continue;
+    }
+
+    // String or template literal
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n) {
+        if (source[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (source[j] === quote) {
+          j += 1;
+          break;
+        }
+        if (quote !== '`' && source[j] === '\n') {
+          break;
+        }
+        j += 1;
+      }
+      push('string', source.slice(i, j));
+      i = j;
+      afterDot = false;
+      continue;
+    }
+
+    // Numbers (including 50_000 separators, decimals, scientific notation)
+    if (
+      (ch >= '0' && ch <= '9') ||
+      (ch === '.' && next !== undefined && next >= '0' && next <= '9')
+    ) {
+      let j = i;
+      while (j < n && /[0-9_.]/.test(source[j])) j++;
+      if (j < n && (source[j] === 'e' || source[j] === 'E')) {
+        j += 1;
+        if (j < n && (source[j] === '+' || source[j] === '-')) j += 1;
+        while (j < n && /[0-9_]/.test(source[j])) j++;
+      }
+      push('number', source.slice(i, j));
+      i = j;
+      afterDot = false;
+      continue;
+    }
+
+    // Identifiers & keywords
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      const word = source.slice(i, j);
+      let kind: HighlightTokenKind = 'plain';
+      if (afterDot) {
+        kind = 'property';
+      } else if (JS_KEYWORDS.has(word)) {
+        kind = 'keyword';
+      } else if (JS_BOOLEANS.has(word)) {
+        kind = 'boolean';
+      } else if (word === 'pool') {
+        kind = 'param_pool';
+      } else if (word === 'score') {
+        kind = 'param_score';
+      } else if (word === 'ctx') {
+        kind = 'param_ctx';
+      } else if (word === 'scored') {
+        kind = 'param_scored';
+      } else if (JS_BUILTINS.has(word)) {
+        kind = 'builtin';
+      }
+      push(kind, word);
+      i = j;
+      afterDot = false;
+      continue;
+    }
+
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      push('plain', ch);
+      i += 1;
+      continue;
+    }
+
+    // Operators & punctuation
+    afterDot = ch === '.';
+    push('operator', ch);
+    i += 1;
+  }
+
+  return tokens;
+}

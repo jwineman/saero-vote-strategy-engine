@@ -7,7 +7,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { FilterStageKind } from '../engine/filters';
 import {
@@ -15,7 +15,25 @@ import {
   applyIndent,
   applyOutdent,
   formatFilterJs,
+  tokenizeJs,
+  type HighlightTokenKind,
 } from '../engine/jsFormat';
+
+const TOKEN_CLASSES: Record<HighlightTokenKind, string> = {
+  comment: 'text-slate-500',
+  string: 'text-emerald-300',
+  number: 'text-amber-300',
+  keyword: 'text-violet-400',
+  boolean: 'text-rose-300',
+  param_pool: 'text-sky-300',
+  param_score: 'text-amber-200',
+  param_ctx: 'text-emerald-300',
+  param_scored: 'text-violet-300',
+  property: 'text-cyan-200',
+  builtin: 'text-blue-300',
+  operator: 'text-slate-400',
+  plain: 'text-slate-100',
+};
 import {
   FilterParamSignature,
   type SignatureParamKey,
@@ -69,8 +87,10 @@ export function FilterCodeModal({
   const [justFormatted, setJustFormatted] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const highlightRef = useRef<HTMLPreElement | null>(null);
 
   const lines = code.split('\n');
+  const tokens = useMemo(() => tokenizeJs(code), [code]);
   const hasUnsaved = code !== originalCode;
 
   useEffect(() => {
@@ -94,9 +114,15 @@ export function FilterCodeModal({
     textareaRef.current?.focus();
   }, []);
 
-  const syncGutterScroll = () => {
-    if (gutterRef.current && textareaRef.current) {
-      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
+  const syncScroll = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = el.scrollTop;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = el.scrollTop;
+      highlightRef.current.scrollLeft = el.scrollLeft;
     }
   };
 
@@ -111,7 +137,7 @@ export function FilterCodeModal({
       if (!el) return;
       el.selectionStart = edit.selectionStart;
       el.selectionEnd = edit.selectionEnd;
-      syncGutterScroll();
+      syncScroll();
     });
   };
 
@@ -274,7 +300,7 @@ export function FilterCodeModal({
               </div>
             </div>
 
-            {/* Line-numbered code editor */}
+            {/* Line-numbered syntax-highlighted code editor */}
             <div className="relative flex min-h-[280px] max-h-[50vh] font-mono text-[13px] leading-6">
               <div
                 ref={gutterRef}
@@ -285,18 +311,38 @@ export function FilterCodeModal({
                   <div key={idx}>{idx + 1}</div>
                 ))}
               </div>
-              <textarea
-                ref={textareaRef}
-                spellCheck={false}
-                autoCapitalize="off"
-                autoCorrect="off"
-                wrap="off"
-                value={code}
-                onChange={(e) => onChangeCode(e.target.value)}
-                onScroll={syncGutterScroll}
-                onKeyDown={handleKeyDown}
-                className="min-h-[280px] w-full flex-1 resize-none overflow-auto bg-transparent px-3.5 py-3 text-emerald-200 caret-emerald-400 focus:outline-none"
-              />
+              <div className="relative min-h-[280px] flex-1 overflow-hidden">
+                <pre
+                  ref={highlightRef}
+                  aria-hidden="true"
+                  style={{ tabSize: 2, fontVariantLigatures: 'none' }}
+                  className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre px-3.5 py-3 font-mono text-[13px] font-normal leading-6"
+                >
+                  {tokens.map((tok, idx) => (
+                    <span key={idx} className={TOKEN_CLASSES[tok.kind]}>
+                      {tok.text}
+                    </span>
+                  ))}
+                  {code.endsWith('\n') ? '\n' : ''}
+                </pre>
+                <textarea
+                  ref={textareaRef}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  wrap="off"
+                  value={code}
+                  onChange={(e) => onChangeCode(e.target.value)}
+                  onScroll={syncScroll}
+                  onKeyDown={handleKeyDown}
+                  style={{
+                    tabSize: 2,
+                    fontVariantLigatures: 'none',
+                    WebkitTextFillColor: 'transparent',
+                  }}
+                  className="relative z-10 h-full min-h-[280px] w-full resize-none overflow-auto whitespace-pre bg-transparent px-3.5 py-3 font-mono text-[13px] font-normal leading-6 text-transparent caret-emerald-400 selection:bg-sky-500/30 focus:outline-none"
+                />
+              </div>
             </div>
 
             <div className="flex items-center justify-between border-t border-slate-800/80 bg-slate-900/40 px-3 py-1.5 font-mono text-[11px] text-slate-500">
