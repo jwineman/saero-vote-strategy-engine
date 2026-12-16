@@ -105,7 +105,6 @@ const SHADOW_GLOBALS = [
   'navigator',
   'location',
   'crypto',
-  'eval',
   'Function',
 ] as const;
 
