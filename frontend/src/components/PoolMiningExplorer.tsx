@@ -1,4 +1,10 @@
-import { Download, Search } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Download,
+  Search,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { httpAeroProvider } from '../api';
 import type { PoolMiningRow } from '../types';
@@ -9,17 +15,96 @@ interface PoolMiningExplorerProps {
 }
 
 type SortField =
+  | 'symbol'
   | 'median_7d_net_apr_pct'
   | 'latest_net_apr_pct'
-  | 'tvl_usd'
-  | 'total_votes_aero'
+  | 'apr_7d_stdev_pct'
+  | 'trend_7d_delta'
   | 'vote_flow_3d_pct'
-  | 'forty_acres_weight_pct';
+  | 'fee_usd'
+  | 'bribe_usd'
+  | 'forty_acres_weight_pct'
+  | 'autopilot_weight_pct'
+  | 'tvl_usd'
+  | 'total_votes_aero';
+
+type SortDirection = 'asc' | 'desc';
+
+const DEFAULT_SORT_DIR: Record<SortField, SortDirection> = {
+  symbol: 'asc',
+  median_7d_net_apr_pct: 'desc',
+  latest_net_apr_pct: 'desc',
+  apr_7d_stdev_pct: 'asc',
+  trend_7d_delta: 'desc',
+  vote_flow_3d_pct: 'desc',
+  fee_usd: 'desc',
+  bribe_usd: 'desc',
+  forty_acres_weight_pct: 'desc',
+  autopilot_weight_pct: 'desc',
+  tvl_usd: 'desc',
+  total_votes_aero: 'desc',
+};
 
 function fmtUsd(n: number): string {
   if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}k`;
   return `$${n.toFixed(0)}`;
+}
+
+function getNumericSortValue(row: PoolMiningRow, field: Exclude<SortField, 'symbol'>): number | null {
+  switch (field) {
+    case 'trend_7d_delta': {
+      const series = row.apr_7d_series;
+      if (!series || series.length < 2) return null;
+      return series[series.length - 1] - series[0];
+    }
+    case 'vote_flow_3d_pct':
+      return row.vote_flow_3d_pct;
+    default: {
+      const val = row[field];
+      return Number.isFinite(val) ? val : null;
+    }
+  }
+}
+
+interface SortButtonProps {
+  field: SortField;
+  label: string;
+  activeField: SortField;
+  direction: SortDirection;
+  onSort: (field: SortField) => void;
+}
+
+function SortButton({
+  field,
+  label,
+  activeField,
+  direction,
+  onSort,
+}: SortButtonProps) {
+  const isActive = activeField === field;
+  return (
+    <button
+      type="button"
+      onClick={() => onSort(field)}
+      className={`group inline-flex items-center gap-1 rounded px-1 py-0.5 transition focus:outline-none focus:ring-1 focus:ring-emerald-500/60 ${
+        isActive
+          ? 'text-emerald-300'
+          : 'text-slate-400 hover:bg-white/5 hover:text-slate-100'
+      }`}
+    >
+      <span>{label}</span>
+      {isActive ? (
+        direction === 'asc' ? (
+          <ArrowUp className="h-3 w-3 shrink-0 text-emerald-400" />
+        ) : (
+          <ArrowDown className="h-3 w-3 shrink-0 text-emerald-400" />
+        )
+      ) : (
+        <ArrowUpDown className="h-3 w-3 shrink-0 text-slate-600 opacity-0 transition group-hover:opacity-100" />
+      )}
+    </button>
+  );
 }
 
 export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
@@ -31,6 +116,16 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
   const [minTvl, setMinTvl] = useState(50_000);
   const [minVotes, setMinVotes] = useState(100_000);
   const [sortBy, setSortBy] = useState<SortField>('median_7d_net_apr_pct');
+  const [sortDir, setSortDir] = useState<SortDirection>('desc');
+
+  const handleSort = (field: SortField) => {
+    if (sortBy === field) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortBy(field);
+      setSortDir(DEFAULT_SORT_DIR[field]);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -56,6 +151,8 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const dirMult = sortDir === 'asc' ? 1 : -1;
+
     return rows
       .filter((r) => r.tvl_usd >= minTvl && r.total_votes_aero >= minVotes)
       .filter(
@@ -65,11 +162,24 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
           r.pool_id.toLowerCase().includes(q),
       )
       .sort((a, b) => {
-        const av = a[sortBy] ?? -9999;
-        const bv = b[sortBy] ?? -9999;
-        return Number(bv) - Number(av);
+        if (sortBy === 'symbol') {
+          return a.symbol.localeCompare(b.symbol) * dirMult;
+        }
+        const av = getNumericSortValue(a, sortBy);
+        const bv = getNumericSortValue(b, sortBy);
+        // Keep missing/null values at the bottom regardless of asc/desc.
+        if (av === null && bv === null) return a.symbol.localeCompare(b.symbol);
+        if (av === null) return 1;
+        if (bv === null) return -1;
+        if (av !== bv) return (av - bv) * dirMult;
+        return b.median_7d_net_apr_pct - a.median_7d_net_apr_pct;
       });
-  }, [rows, query, minTvl, minVotes, sortBy]);
+  }, [rows, query, minTvl, minVotes, sortBy, sortDir]);
+
+  const ariaSortFor = (fields: SortField[]): 'ascending' | 'descending' | 'none' => {
+    if (!fields.includes(sortBy)) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
 
   return (
     <section className="rounded-xl border border-white/10 bg-[#12151B] p-5">
@@ -81,7 +191,7 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
           <p className="mt-0.5 text-xs text-slate-400">
             Inspect 7-day Net APR persistence, 3-day vote-flow crowding, fee vs.
             bribe mix, and 40acres/Autopilot weights across all indexed V3
-            gauges.
+            gauges. Click any column header to sort.
           </p>
         </div>
         <a
@@ -132,21 +242,45 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
             <option value={1_000_000}>1M</option>
           </select>
         </label>
-        <label className="flex items-center justify-between rounded-lg border border-white/10 bg-[#0B0D10] px-3 py-1.5 text-xs text-slate-400">
+        <div className="flex items-center justify-between gap-1 rounded-lg border border-white/10 bg-[#0B0D10] px-3 py-1.5 text-xs text-slate-400">
           <span>Sort</span>
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortField)}
-            className="bg-transparent text-slate-100 focus:outline-none"
-          >
-            <option value="median_7d_net_apr_pct">7d Med Net APR</option>
-            <option value="latest_net_apr_pct">1d Net APR</option>
-            <option value="vote_flow_3d_pct">3d Vote Flow</option>
-            <option value="total_votes_aero">Total Votes</option>
-            <option value="tvl_usd">TVL</option>
-            <option value="forty_acres_weight_pct">40acres Weight</option>
-          </select>
-        </label>
+          <div className="flex items-center gap-1">
+            <select
+              value={sortBy}
+              onChange={(e) => {
+                const next = e.target.value as SortField;
+                setSortBy(next);
+                setSortDir(DEFAULT_SORT_DIR[next]);
+              }}
+              className="bg-transparent text-slate-100 focus:outline-none"
+            >
+              <option value="median_7d_net_apr_pct">7d Med Net APR</option>
+              <option value="latest_net_apr_pct">1d Net APR</option>
+              <option value="apr_7d_stdev_pct">7d APR Volatility (SD)</option>
+              <option value="trend_7d_delta">7d Trend Change</option>
+              <option value="vote_flow_3d_pct">3d Vote Flow</option>
+              <option value="fee_usd">24h Fees</option>
+              <option value="bribe_usd">24h Bribes</option>
+              <option value="forty_acres_weight_pct">40acres Weight</option>
+              <option value="autopilot_weight_pct">Autopilot Weight</option>
+              <option value="tvl_usd">TVL</option>
+              <option value="total_votes_aero">Total Votes</option>
+              <option value="symbol">Pool Name</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+              title={`Toggle sort direction (currently ${sortDir === 'desc' ? 'descending' : 'ascending'})`}
+              className="rounded p-0.5 text-emerald-400 transition hover:bg-white/10"
+            >
+              {sortDir === 'asc' ? (
+                <ArrowUp className="h-3.5 w-3.5" />
+              ) : (
+                <ArrowDown className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
       </div>
 
       {error && (
@@ -159,23 +293,144 @@ export function PoolMiningExplorer({ stakeAero }: PoolMiningExplorerProps) {
         <table className="w-full text-left text-xs">
           <thead className="border-b border-white/10 bg-[#0B0D10] text-[11px] text-slate-400">
             <tr>
-              <th className="px-3 py-2.5 font-medium">Pool</th>
-              <th className="px-3 py-2.5 text-right font-medium">
-                7d Med Net APR
+              <th
+                aria-sort={ariaSortFor(['symbol'])}
+                className="px-3 py-2.5 font-medium"
+              >
+                <SortButton
+                  field="symbol"
+                  label="Pool"
+                  activeField={sortBy}
+                  direction={sortDir}
+                  onSort={handleSort}
+                />
               </th>
-              <th className="px-3 py-2.5 text-right font-medium">
-                1d Net / SD
+              <th
+                aria-sort={ariaSortFor(['median_7d_net_apr_pct'])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <SortButton
+                  field="median_7d_net_apr_pct"
+                  label="7d Med Net APR"
+                  activeField={sortBy}
+                  direction={sortDir}
+                  onSort={handleSort}
+                />
               </th>
-              <th className="px-3 py-2.5 text-center font-medium">7d Trend</th>
-              <th className="px-3 py-2.5 text-right font-medium">3d Flow</th>
-              <th className="px-3 py-2.5 text-right font-medium">
-                Fees / Bribes
+              <th
+                aria-sort={ariaSortFor(['latest_net_apr_pct', 'apr_7d_stdev_pct'])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <div className="inline-flex items-center gap-0.5">
+                  <SortButton
+                    field="latest_net_apr_pct"
+                    label="1d Net"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <span className="text-slate-600">/</span>
+                  <SortButton
+                    field="apr_7d_stdev_pct"
+                    label="SD"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                </div>
               </th>
-              <th className="px-3 py-2.5 text-right font-medium">
-                40a / Auto %
+              <th
+                aria-sort={ariaSortFor(['trend_7d_delta'])}
+                className="px-3 py-2.5 text-center font-medium"
+              >
+                <SortButton
+                  field="trend_7d_delta"
+                  label="7d Trend"
+                  activeField={sortBy}
+                  direction={sortDir}
+                  onSort={handleSort}
+                />
               </th>
-              <th className="px-3 py-2.5 text-right font-medium">
-                TVL / Votes
+              <th
+                aria-sort={ariaSortFor(['vote_flow_3d_pct'])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <SortButton
+                  field="vote_flow_3d_pct"
+                  label="3d Flow"
+                  activeField={sortBy}
+                  direction={sortDir}
+                  onSort={handleSort}
+                />
+              </th>
+              <th
+                aria-sort={ariaSortFor(['fee_usd', 'bribe_usd'])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <div className="inline-flex items-center gap-0.5">
+                  <SortButton
+                    field="fee_usd"
+                    label="Fees"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <span className="text-slate-600">/</span>
+                  <SortButton
+                    field="bribe_usd"
+                    label="Bribes"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                </div>
+              </th>
+              <th
+                aria-sort={ariaSortFor([
+                  'forty_acres_weight_pct',
+                  'autopilot_weight_pct',
+                ])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <div className="inline-flex items-center gap-0.5">
+                  <SortButton
+                    field="forty_acres_weight_pct"
+                    label="40a"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <span className="text-slate-600">/</span>
+                  <SortButton
+                    field="autopilot_weight_pct"
+                    label="Auto %"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                </div>
+              </th>
+              <th
+                aria-sort={ariaSortFor(['tvl_usd', 'total_votes_aero'])}
+                className="px-3 py-2.5 text-right font-medium"
+              >
+                <div className="inline-flex items-center gap-0.5">
+                  <SortButton
+                    field="tvl_usd"
+                    label="TVL"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                  <span className="text-slate-600">/</span>
+                  <SortButton
+                    field="total_votes_aero"
+                    label="Votes"
+                    activeField={sortBy}
+                    direction={sortDir}
+                    onSort={handleSort}
+                  />
+                </div>
               </th>
             </tr>
           </thead>
