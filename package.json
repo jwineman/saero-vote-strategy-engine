@@ -10,6 +10,7 @@
     "build:cf": "npm run build:wasm && npm run build:frontend && npm run build:worker",
     "dev:cli": "cargo run -p aero-autovoter-cli -- serve",
     "dev:cf": "npm run build:wasm && npm run build:frontend && node scripts/run-wrangler.mjs dev",
+    "pull:cf": "node scripts/pull-cf.mjs",
     "seed:cf": "node scripts/seed-cf.mjs",
     "deploy:cf": "npm run build:wasm && npm run build:frontend && node scripts/run-wrangler.mjs deploy"
   },

@@ -143,11 +143,15 @@ npm run seed:cf -- --remote
 npm run deploy:cf
 ```
 
-### GitHub Actions CI & Auto-Deploy
+### GitHub Actions CI, Auto-Deploy & Daily KV Data Sync
 
-[`.github/workflows/ci-deploy.yml`](.github/workflows/ci-deploy.yml) runs `cargo fmt --check`, `cargo clippy`, `cargo check -p wingman-worker --target wasm32-unknown-unknown`, `cargo test --workspace`, and `npm --prefix frontend run build` on pull requests, and deploys to Cloudflare on pushes to `main`.
+- [`.github/workflows/ci-deploy.yml`](.github/workflows/ci-deploy.yml) runs `cargo fmt --check`, `cargo clippy`, `cargo check -p wingman-worker --target wasm32-unknown-unknown`, `cargo check -p wingman-wasm --target wasm32-unknown-unknown`, `cargo test --workspace`, and `npm --prefix frontend run build` on pull requests, and deploys to Cloudflare on pushes to `main`.
+- [`.github/workflows/sync-daily-kv.yml`](.github/workflows/sync-daily-kv.yml) runs daily at `00:30 UTC` (and via manual **Run workflow** dispatch) to keep production Cloudflare KV (`WINGMAN_DATA`) current as new UTC days finalize on Base:
+  1. Pulls the current `snapshot:compacted_v1` and `registry:v3_gauges` from Cloudflare KV (`npm run pull:cf -- --remote`).
+  2. Hydrates per-day immutable blobs from `compacted_v1.json`, refreshes active V3 gauges, and catches up any missing finalized UTC days — including trading fees, bribes, `Metaquoter` slippage curves, and observed **40acres** & **Autopilot** allocations (`cargo run --release -p aero-autovoter-cli -- sync-latest`).
+  3. Runs `audit` and uploads the updated snapshot back to Cloudflare KV with monotonic `--min-market-days` / `--min-voter-days` guards (`npm run seed:cf -- --remote`) so history can never be truncated.
 
-Configure the following under **Settings → Secrets and variables → Actions**:
+Configure the following under **Settings → Secrets and variables → Actions** (or the `production` environment):
 
 | Name | Kind | Required | Purpose |
 | --- | --- | --- | --- |
@@ -155,6 +159,8 @@ Configure the following under **Settings → Secrets and variables → Actions**
 | `CLOUDFLARE_ACCOUNT_ID` | Secret | Yes | Your Cloudflare Account ID |
 | `CLOUDFLARE_KV_NAMESPACE_ID` | Variable (or Secret) | Yes | 32-char ID of your `WINGMAN_DATA` KV namespace |
 | `CLOUDFLARE_WORKER_NAME` | Variable | No | Overrides default Worker name (`wingman`) without editing `wrangler.jsonc` |
+| `ALCHEMY_API_KEY` | Secret | Recommended | Base archive RPC key for fast, reliable daily KV syncing (falls back to public Base RPCs if unset) |
+| `BASE_RPC_URL` | Secret | No | Optional custom Base archive RPC endpoint (takes precedence over `ALCHEMY_API_KEY`) |
 
 ---
 

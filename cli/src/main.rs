@@ -29,7 +29,10 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Wait 10 minutes past UTC midnight before attempting to index a newly closed UTC day.
+const FINALIZATION_BUFFER_SECS: i64 = 600;
 
 #[derive(Parser)]
 #[command(
@@ -78,6 +81,20 @@ enum Commands {
         /// Optional cadence (in days) to also index 40acres on-chain V3 allocations (e.g. 3 or 7)
         #[arg(long)]
         voter_every_days: Option<usize>,
+    },
+    /// Hydrate per-day immutable blobs under market/ & voter/ from index/compacted_v1.json
+    Hydrate,
+    /// Catch up all missing finalized UTC days (market + 40acres + Autopilot) through yesterday
+    SyncLatest {
+        /// Optional override start date (YYYY-MM-DD); defaults to day after latest indexed market day
+        #[arg(long)]
+        from: Option<String>,
+        /// Maximum number of finalized days to index in a single run
+        #[arg(long, default_value_t = 14)]
+        max_days: usize,
+        /// Skip refreshing registry/v3_gauges.json before syncing new days
+        #[arg(long, default_value_t = false)]
+        skip_discover_gauges: bool,
     },
     /// Run a multi-competitor backtest (Simulated strategies + Observed 40acres)
     Backtest {
@@ -358,6 +375,157 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 "Rebuilt compacted index: {} market days, {} observed voters.",
                 compacted.market_days.len(),
                 compacted.voter_days.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Hydrate => {
+            let stats = store.hydrate_from_compacted()?;
+            println!(
+                "Hydrated snapshot store from index/compacted_v1.json: {} market days written ({} existing), {} voter days written ({} existing).",
+                stats.market_written,
+                stats.market_existing,
+                stats.voter_written,
+                stats.voter_existing
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SyncLatest {
+            from,
+            max_days,
+            skip_discover_gauges,
+        } => {
+            let hydration = store.hydrate_from_compacted()?;
+            if hydration.market_written > 0 || hydration.voter_written > 0 {
+                println!(
+                    "Hydrated {} market days and {} voter days from index/compacted_v1.json.",
+                    hydration.market_written, hydration.voter_written
+                );
+            }
+
+            let existing = store.load_compacted()?;
+            let prev_market_days = existing.market_days.len();
+            let prev_voter_days = existing.voter_days.len();
+            let latest_indexed = existing.market_days.last().map(|d| d.day);
+
+            let explicit_from = from.as_deref().map(UtcDay::parse_iso).transpose()?;
+            let now_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| format!("system clock before UNIX epoch: {e}"))?
+                .as_secs() as i64;
+            let days = compute_catchup_days(latest_indexed, explicit_from, now_ts, max_days)?;
+
+            let rpc = RpcPool::new(resolve_rpc_pool())?;
+            let gauges = if skip_discover_gauges {
+                load_v3_gauges(&cli.data_dir)?
+            } else {
+                println!(
+                    "Refreshing active V3 gauge registry across {} RPCs...",
+                    rpc.endpoint_count()
+                );
+                let _ = io::stdout().flush();
+                let entries = discover_v3_gauges(&rpc, &cli.data_dir, 0.0).await?;
+                println!(
+                    "Cached {} V3 gauges in {}/registry/v3_gauges.json.",
+                    entries.len(),
+                    cli.data_dir.display()
+                );
+                entries
+            };
+
+            if days.is_empty() {
+                let latest_str = latest_indexed
+                    .map(UtcDay::to_iso)
+                    .unwrap_or_else(|| "n/a".to_string());
+                println!(
+                    "Already up to date through {latest_str} ({prev_market_days} market days, {prev_voter_days} voter days)."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let first_day = days[0].to_iso();
+            let last_day = days[days.len() - 1].to_iso();
+            println!(
+                "Catching up {} finalized UTC day(s) ({first_day} .. {last_day}) across {} gauges & {} RPCs...",
+                days.len(),
+                gauges.len(),
+                rpc.endpoint_count()
+            );
+            let _ = io::stdout().flush();
+
+            let incentives = fetch_v3_incentive_programs(&rpc, &gauges).await?;
+            println!(
+                "Loaded {} on-chain V3 bribe incentive programs.",
+                incentives.len()
+            );
+            let _ = io::stdout().flush();
+
+            let fallback_40a_ids = discover_40a_saero_token_ids(&rpc).await.unwrap_or_default();
+            let started_at = Instant::now();
+
+            for (idx, cur) in days.iter().copied().enumerate() {
+                let day_start = Instant::now();
+                let snap = sync_v3_market_day(&rpc, &mut store, &gauges, &incentives, cur).await?;
+                let gross_usd: f64 = snap.pools.iter().map(|p| p.gross_revenue_usd()).sum();
+                println!(
+                    "  [{}/{}] {} ({:.1}s) | block={} | pools={} | quotes={} | gross_rev=${gross_usd:.2} | AERO=${:.4}",
+                    idx + 1,
+                    days.len(),
+                    snap.day.to_iso(),
+                    day_start.elapsed().as_secs_f64(),
+                    snap.block_number,
+                    snap.pools.len(),
+                    snap.token_quote_curves.len(),
+                    snap.aero_price_usd
+                );
+
+                match sync_40a_v3_voter_day(&rpc, &mut store, &gauges, &fallback_40a_ids, cur).await
+                {
+                    Ok(vd) => println!(
+                        "    [40acres]   alloc={:.0} AERO across {} pools",
+                        vd.total_allocated_aero,
+                        vd.weights.len()
+                    ),
+                    Err(aero_autovoter_indexer::sync::SyncError::MissingData(msg)) => {
+                        println!("    [40acres]   skipped ({msg})");
+                    }
+                    Err(e) => return Err(Box::new(e)),
+                }
+
+                match sync_autopilot_v3_voter_day(&rpc, &mut store, &gauges, cur).await {
+                    Ok(vd) => println!(
+                        "    [autopilot] alloc={:.0} AERO across {} pools",
+                        vd.total_allocated_aero,
+                        vd.weights.len()
+                    ),
+                    Err(aero_autovoter_indexer::sync::SyncError::MissingData(msg)) => {
+                        println!("    [autopilot] skipped ({msg})");
+                    }
+                    Err(e) => return Err(Box::new(e)),
+                }
+                let _ = io::stdout().flush();
+            }
+
+            let rebuilt = store.rebuild_compacted_index()?;
+            if rebuilt.market_days.len() < prev_market_days
+                || rebuilt.voter_days.len() < prev_voter_days
+            {
+                return Err(format!(
+                    "safety abort: rebuilt compacted index shrank (market {} -> {}, voter {} -> {})",
+                    prev_market_days,
+                    rebuilt.market_days.len(),
+                    prev_voter_days,
+                    rebuilt.voter_days.len()
+                )
+                .into());
+            }
+
+            println!(
+                "Sync-latest complete in {}: {} market days (+{}), {} voter days (+{}).",
+                format_duration_hms(started_at.elapsed().as_secs()),
+                rebuilt.market_days.len(),
+                rebuilt.market_days.len().saturating_sub(prev_market_days),
+                rebuilt.voter_days.len(),
+                rebuilt.voter_days.len().saturating_sub(prev_voter_days),
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -785,6 +953,39 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     }
 }
 
+fn compute_catchup_days(
+    latest_indexed: Option<UtcDay>,
+    explicit_from: Option<UtcDay>,
+    now_ts: i64,
+    max_days: usize,
+) -> Result<Vec<UtcDay>, String> {
+    if max_days == 0 {
+        return Err("--max-days must be >= 1".to_string());
+    }
+    let start_day = match (explicit_from, latest_indexed) {
+        (Some(from), _) => from,
+        (None, Some(latest)) => latest.next_day(),
+        (None, None) => {
+            return Err(
+                "no existing market history found; pass --from YYYY-MM-DD or pull compacted_v1.json first"
+                    .to_string(),
+            );
+        }
+    };
+    let latest_finalized = UtcDay::from_unix_secs(now_ts - FINALIZATION_BUFFER_SECS).add_days(-1);
+    if start_day > latest_finalized {
+        return Ok(Vec::new());
+    }
+
+    let mut days = Vec::new();
+    let mut cur = start_day;
+    while cur <= latest_finalized && days.len() < max_days {
+        days.push(cur);
+        cur = cur.next_day();
+    }
+    Ok(days)
+}
+
 fn format_duration_hms(total_secs: u64) -> String {
     let hours = total_secs / 3_600;
     let mins = (total_secs % 3_600) / 60;
@@ -800,7 +1001,8 @@ fn format_duration_hms(total_secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_duration_hms;
+    use super::{FINALIZATION_BUFFER_SECS, compute_catchup_days, format_duration_hms};
+    use aero_autovoter_core::types::UtcDay;
 
     #[test]
     fn format_duration_hms_formats_seconds_minutes_and_hours() {
@@ -808,5 +1010,34 @@ mod tests {
         assert_eq!(format_duration_hms(45), "45s");
         assert_eq!(format_duration_hms(125), "2m05s");
         assert_eq!(format_duration_hms(3_661), "1h01m01s");
+    }
+
+    #[test]
+    fn compute_catchup_days_respects_finalization_buffer_and_cap() {
+        let dec13 = UtcDay::parse_iso("2026-12-13").unwrap();
+        let dec14 = UtcDay::parse_iso("2026-12-14").unwrap();
+        let dec15 = UtcDay::parse_iso("2026-12-15").unwrap();
+        let dec16 = UtcDay::parse_iso("2026-12-16").unwrap();
+
+        // 00:30 UTC on Dec 16 => Dec 14 and Dec 15 are finalized.
+        let dec16_0030 = dec16.start_ts() + 1_800;
+        let days = compute_catchup_days(Some(dec13), None, dec16_0030, 14).unwrap();
+        assert_eq!(days, vec![dec14, dec15]);
+
+        // 00:05 UTC on Dec 16 (inside 10-min buffer) => only Dec 14 is eligible.
+        let dec16_0005 = dec16.start_ts() + (FINALIZATION_BUFFER_SECS / 2);
+        let buffered = compute_catchup_days(Some(dec13), None, dec16_0005, 14).unwrap();
+        assert_eq!(buffered, vec![dec14]);
+
+        // Cap at max_days = 1 => only Dec 14 returned.
+        let capped = compute_catchup_days(Some(dec13), None, dec16_0030, 1).unwrap();
+        assert_eq!(capped, vec![dec14]);
+
+        // Already up to date through Dec 15 => empty list.
+        let up_to_date = compute_catchup_days(Some(dec15), None, dec16_0030, 14).unwrap();
+        assert!(up_to_date.is_empty());
+
+        // Empty store without explicit --from fails loudly.
+        assert!(compute_catchup_days(None, None, dec16_0030, 14).is_err());
     }
 }

@@ -28,6 +28,13 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+function formatUtcDay(day) {
+  if (typeof day === 'number' && Number.isFinite(day)) {
+    return new Date(day * 86_400_000).toISOString().slice(0, 10);
+  }
+  return day ?? 'n/a';
+}
+
 function requireFlagValue(argv, idx, flag) {
   const value = argv[idx];
   if (!value || value.startsWith('-')) {
@@ -37,6 +44,14 @@ function requireFlagValue(argv, idx, flag) {
   return value;
 }
 
+function parseNonNegativeInt(raw, flag) {
+  if (!/^\d+$/.test(raw)) {
+    console.error(`Invalid non-negative integer for ${flag}: ${raw}`);
+    process.exit(1);
+  }
+  return Number.parseInt(raw, 10);
+}
+
 function parseArgs(argv) {
   const opts = {
     mode: 'remote',
@@ -44,6 +59,8 @@ function parseArgs(argv) {
     binding: 'WINGMAN_DATA',
     namespaceId: null,
     dataDir: path.join(ROOT_DIR, 'data'),
+    minMarketDays: 1,
+    minVoterDays: 0,
     help: false,
   };
 
@@ -68,6 +85,18 @@ function parseArgs(argv) {
       case '--data-dir':
         opts.dataDir = path.resolve(process.cwd(), requireFlagValue(argv, ++i, '--data-dir'));
         break;
+      case '--min-market-days':
+        opts.minMarketDays = parseNonNegativeInt(
+          requireFlagValue(argv, ++i, '--min-market-days'),
+          '--min-market-days'
+        );
+        break;
+      case '--min-voter-days':
+        opts.minVoterDays = parseNonNegativeInt(
+          requireFlagValue(argv, ++i, '--min-voter-days'),
+          '--min-voter-days'
+        );
+        break;
       case '-h':
       case '--help':
         opts.help = true;
@@ -84,13 +113,15 @@ function printHelp() {
   console.log(`Usage: node scripts/seed-cf.mjs [options]
 
 Options:
-  --remote              Upload snapshot & gauge registry to remote Cloudflare KV (default)
-  --local               Upload to local Wrangler dev KV (.wrangler/state/v3/kv)
-  --dry-run             Inspect payloads and print summary without calling wrangler
-  --binding <name>      KV binding name in wrangler.jsonc (default: WINGMAN_DATA)
-  --namespace-id <id>   Explicit KV namespace ID (overrides CLOUDFLARE_KV_NAMESPACE_ID)
-  --data-dir <path>     Path to local data directory (default: ./data)
-  -h, --help            Show this help message`);
+  --remote                Upload snapshot & gauge registry to remote Cloudflare KV (default)
+  --local                 Upload to local Wrangler dev KV (.wrangler/state/v3/kv)
+  --dry-run               Inspect payloads and print summary without calling wrangler
+  --binding <name>        KV binding name in wrangler.jsonc (default: WINGMAN_DATA)
+  --namespace-id <id>     Explicit KV namespace ID (overrides CLOUDFLARE_KV_NAMESPACE_ID)
+  --data-dir <path>       Path to local data directory (default: ./data)
+  --min-market-days <n>   Refuse upload if snapshot has fewer than <n> market days (default: 1)
+  --min-voter-days <n>    Refuse upload if snapshot has fewer than <n> voter days (default: 0)
+  -h, --help              Show this help message`);
 }
 
 function main() {
@@ -113,8 +144,21 @@ function main() {
   const snapshot = JSON.parse(snapshotRaw);
   const marketDays = snapshot.market_days?.length ?? 0;
   const voterDays = snapshot.voter_days?.length ?? 0;
-  const firstDay = snapshot.market_days?.[0]?.day ?? 'n/a';
-  const lastDay = snapshot.market_days?.[marketDays - 1]?.day ?? 'n/a';
+  const firstDay = formatUtcDay(snapshot.market_days?.[0]?.day);
+  const lastDay = formatUtcDay(snapshot.market_days?.[marketDays - 1]?.day);
+
+  if (marketDays < opts.minMarketDays) {
+    console.error(
+      `Safety abort: compacted snapshot has ${marketDays} market days, below --min-market-days=${opts.minMarketDays}.`
+    );
+    process.exit(1);
+  }
+  if (voterDays < opts.minVoterDays) {
+    console.error(
+      `Safety abort: compacted snapshot has ${voterDays} voter days, below --min-voter-days=${opts.minVoterDays}.`
+    );
+    process.exit(1);
+  }
 
   const items = [
     {

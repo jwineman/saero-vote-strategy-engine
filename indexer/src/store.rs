@@ -21,6 +21,15 @@ pub struct LocalFileSnapshotStore {
     root: PathBuf,
 }
 
+/// Summary returned by [`LocalFileSnapshotStore::hydrate_from_compacted`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HydrationStats {
+    pub market_written: usize,
+    pub market_existing: usize,
+    pub voter_written: usize,
+    pub voter_existing: usize,
+}
+
 impl LocalFileSnapshotStore {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -182,6 +191,39 @@ impl LocalFileSnapshotStore {
         fs::rename(&tmp_path, &out_path).map_err(|e| StoreError::Io(e.to_string()))?;
 
         Ok(compacted)
+    }
+
+    /// Explodes an existing `index/compacted_v1.json` (for example, downloaded from
+    /// Cloudflare KV onto a stateless CI runner) into immutable per-day blobs under
+    /// `market/` and `voter/` without overwriting any already-present files.
+    ///
+    /// Calling this before syncing new finalized days guarantees that a subsequent
+    /// [`Self::rebuild_compacted_index`] retains all previously archived history.
+    pub fn hydrate_from_compacted(&mut self) -> Result<HydrationStats, StoreError> {
+        let path = self.compacted_path();
+        if !path.exists() {
+            return Ok(HydrationStats::default());
+        }
+        let raw = fs::read(&path).map_err(|e| StoreError::Io(e.to_string()))?;
+        let compacted: CompactedHistory =
+            serde_json::from_slice(&raw).map_err(|e| StoreError::Serialization(e.to_string()))?;
+
+        let mut stats = HydrationStats::default();
+        for market_day in &compacted.market_days {
+            match self.put_market_day(market_day) {
+                Ok(()) => stats.market_written += 1,
+                Err(StoreError::AlreadyExists(_)) => stats.market_existing += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        for voter_day in &compacted.voter_days {
+            match self.put_voter_day(voter_day) {
+                Ok(()) => stats.voter_written += 1,
+                Err(StoreError::AlreadyExists(_)) => stats.voter_existing += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(stats)
     }
 }
 
@@ -374,6 +416,67 @@ mod tests {
                 .get_market_day(ProtocolEra::V3, day.day)
                 .unwrap()
                 .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrates_per_day_blobs_from_compacted_index_without_losing_history() {
+        let dir = temp_store_dir("hydrate");
+        let mut store = LocalFileSnapshotStore::new(&dir);
+        let day1 = sample_market("2026-12-13");
+        let day2 = sample_market("2026-12-14");
+        let now = day2.day.end_ts() + 600;
+
+        let voter1 = FinalizedVoterDay {
+            schema_version: SCHEMA_VERSION,
+            voter: ObservedVoterId::FortyAcres,
+            day: day1.day,
+            era: ProtocolEra::V3,
+            block_number: day1.block_number,
+            block_timestamp: day1.block_timestamp,
+            total_allocated_aero: 100_000.0,
+            weights: std::collections::BTreeMap::from([(day1.pools[0].pool_id.clone(), 1.0)]),
+        };
+        store.put_validated_market_day(&day1, now).unwrap();
+        store.put_validated_voter_day(&voter1, now).unwrap();
+        store.rebuild_compacted_index().unwrap();
+
+        // Simulate a stateless CI runner that only has `index/compacted_v1.json`.
+        fs::remove_dir_all(dir.join("market")).unwrap();
+        fs::remove_dir_all(dir.join("voter")).unwrap();
+
+        let first = store.hydrate_from_compacted().unwrap();
+        assert_eq!(
+            first,
+            HydrationStats {
+                market_written: 1,
+                market_existing: 0,
+                voter_written: 1,
+                voter_existing: 0,
+            }
+        );
+
+        // Append a brand-new day and rebuild; day 1 must remain intact alongside day 2.
+        store.put_validated_market_day(&day2, now).unwrap();
+        let rebuilt = store.rebuild_compacted_index().unwrap();
+        assert_eq!(rebuilt.market_days.len(), 2);
+        assert_eq!(rebuilt.market_days[0], day1);
+        assert_eq!(rebuilt.market_days[1], day2);
+        assert_eq!(rebuilt.voter_days.len(), 1);
+        assert_eq!(rebuilt.voter_days[0], voter1);
+
+        // Re-running hydration is strictly idempotent.
+        let second = store.hydrate_from_compacted().unwrap();
+        assert_eq!(
+            second,
+            HydrationStats {
+                market_written: 0,
+                market_existing: 2,
+                voter_written: 0,
+                voter_existing: 1,
+            }
         );
 
         let _ = fs::remove_dir_all(&dir);
