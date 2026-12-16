@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Calendar,
   Check,
   ChevronDown,
   ChevronUp,
@@ -15,6 +16,7 @@ import { httpAeroProvider } from '../api';
 import { useBacktest } from '../state/BacktestProvider';
 import {
   DEFAULT_STRATEGY,
+  recommendedScaleParams,
   type LiveNftState,
   type StrategySpec,
   type VoteRecommendation,
@@ -61,11 +63,16 @@ export function VoteWorkspace() {
   const [nftQuery, setNftQuery] = useState('');
   const [nftSort, setNftSort] = useState<'power' | 'unlocked' | 'id'>('power');
   const [hideZeroPower, setHideZeroPower] = useState(true);
-  const [topN, setTopN] = useState<number>(activeStrategy.top_n);
+  const [lockDays, setLockDays] = useState<3 | 4>(3);
+  const activeTopN =
+    activeStrategy.kind === 'water_fill_persistent'
+      ? 3
+      : activeStrategy.top_n;
+  const [topN, setTopN] = useState<number>(activeTopN);
 
   useEffect(() => {
-    setTopN(activeStrategy.top_n);
-  }, [activeStrategy.top_n]);
+    setTopN(activeTopN);
+  }, [activeTopN]);
 
   const nfts = backtestState.walletNfts;
   const poolSymbols = backtestState.walletPoolSymbols;
@@ -145,10 +152,12 @@ export function VoteWorkspace() {
     setRecError(null);
     setCheckedPools({});
 
-    const strategy: StrategySpec = {
-      ...activeStrategy,
-      top_n: topN,
-    };
+    const strategy: StrategySpec =
+      activeStrategy.kind === 'water_fill_persistent'
+        ? { ...activeStrategy, lock_days: lockDays }
+        : activeStrategy.kind === 'default_strategy'
+          ? { ...activeStrategy, top_n: topN, lock_days: lockDays }
+          : { ...activeStrategy, top_n: topN };
 
     httpAeroProvider
       .fetchRecommendation({
@@ -173,7 +182,7 @@ export function VoteWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [selectedNft, topN, activeStrategy]);
+  }, [selectedNft, topN, lockDays, activeStrategy]);
 
   const copyText = useCallback((key: string, text: string) => {
     void navigator.clipboard.writeText(text);
@@ -305,21 +314,45 @@ export function VoteWorkspace() {
               </p>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              {activeStrategy.kind !== 'water_fill_persistent' && (
+                <div className="flex items-center gap-1 text-xs text-slate-400">
+                  <span className="mr-0.5">Pools:</span>
+                  {[1, 2, 3, 4, 6, 8, 12].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setTopN(n)}
+                      className={`rounded border px-2 py-1 font-mono text-xs transition ${
+                        topN === n
+                          ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                          : 'border-white/10 bg-[#0B0D10] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              )}
               <div className="flex items-center gap-1 text-xs text-slate-400">
-                <span className="mr-0.5">Pools:</span>
-                {[3, 4, 5, 8, 12, 15].map((n) => (
+                <span className="mr-0.5">Hold:</span>
+                {([3, 4] as const).map((d) => (
                   <button
-                    key={n}
+                    key={d}
                     type="button"
-                    onClick={() => setTopN(n)}
+                    onClick={() => setLockDays(d)}
+                    title={
+                      d === 3
+                        ? '72h standard cooldown (or Fri–Sun weekend leg)'
+                        : '96h Mon–Thu Wall-Street weekday leg'
+                    }
                     className={`rounded border px-2 py-1 font-mono text-xs transition ${
-                      topN === n
+                      lockDays === d
                         ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
                         : 'border-white/10 bg-[#0B0D10] text-slate-400 hover:text-white'
                     }`}
                   >
-                    {n}
+                    {d === 3 ? '72h' : '96h'}
                   </button>
                 ))}
               </div>
@@ -419,6 +452,38 @@ export function VoteWorkspace() {
                   </div>
                 </div>
               </div>
+
+              {/* Wall-Street Sync & Lockup Calendar Cue */}
+              {recommendation.lock_days != null &&
+                recommendation.weekend_days_in_lockup != null && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/20 bg-sky-950/20 px-3.5 py-2.5 text-xs text-slate-300">
+                    <div className="flex items-center gap-2">
+                      <Calendar className="h-4 w-4 shrink-0 text-sky-400" />
+                      <span>
+                        <strong className="text-sky-200">
+                          Wall-Street Calendar ({recommendation.lock_days}d hold):
+                        </strong>{' '}
+                        {recommendation.weekend_days_in_lockup === 0 ? (
+                          <>
+                            0 weekend days ahead — tokenized equities (*c) scored
+                            at full Mon–Fri strength.
+                          </>
+                        ) : (
+                          <>
+                            {recommendation.weekend_days_in_lockup} of{' '}
+                            {recommendation.lock_days} days fall on Sat/Sun —
+                            trimming tokenized equities into 24/7 crypto pools.
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-400">
+                      Tip: Mon 00:00 UTC (96h) + Fri 00:00 UTC (72h) aligns 1T
+                      NFTs with US market hours · Rec. for this NFT: Top{' '}
+                      {recommendedScaleParams(selectedNft.voting_power_aero).top_n}
+                    </span>
+                  </div>
+                )}
 
               {/* Target Pools Table */}
               <div className="overflow-x-auto rounded-lg border border-white/10">

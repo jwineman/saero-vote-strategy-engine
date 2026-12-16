@@ -17,8 +17,26 @@ export type StrategySpec =
       apr_cap_pct: number;
       vol_penalty: number;
       vote_flow_beta: number;
+      vote_flow_7d_inflow_beta?: number;
+      calendar_stock_haircut?: number;
+      lock_days?: number;
       min_tvl_usd: number;
       min_votes_aero: number;
+    }
+  | {
+      kind: 'water_fill_persistent';
+      lookback_days: number;
+      apr_cap_pct: number;
+      vol_penalty: number;
+      vote_flow_beta: number;
+      vote_flow_7d_inflow_beta?: number;
+      calendar_stock_haircut?: number;
+      lock_days?: number;
+      min_tvl_usd: number;
+      min_votes_aero: number;
+      max_weight_per_pool?: number;
+      min_weight?: number;
+      max_pools?: number;
     };
 
 export type ObservedVoterId =
@@ -172,6 +190,8 @@ export interface VoteRecommendation {
   stake_usd: number;
   strategy: StrategySpec;
   used_live_votes: boolean;
+  lock_days?: number;
+  weekend_days_in_lockup?: number;
   est_portfolio_net_apr_pct: number;
   est_portfolio_gross_apr_pct: number;
   observed_40a_apr_pct: number | null;
@@ -211,6 +231,8 @@ export function recommendedScaleParams(stakeAero: number): {
   top_n: number;
   tranches: number;
 } {
+  if (stakeAero < 6_000) return { top_n: 1, tranches: 1 };
+  if (stakeAero < 15_000) return { top_n: 2, tranches: 1 };
   if (stakeAero < 50_000) return { top_n: 3, tranches: 1 };
   if (stakeAero < 150_000) return { top_n: 4, tranches: 1 };
   if (stakeAero < 400_000) return { top_n: 6, tranches: 3 };
@@ -222,11 +244,30 @@ export const DEFAULT_STRATEGY: StrategySpec = {
   kind: 'default_strategy',
   top_n: 3,
   lookback_days: 7,
-  apr_cap_pct: 60,
+  apr_cap_pct: 40,
   vol_penalty: 0.25,
   vote_flow_beta: 0.2,
+  vote_flow_7d_inflow_beta: 0.15,
+  calendar_stock_haircut: 0.5,
+  lock_days: 3,
   min_tvl_usd: 50_000,
   min_votes_aero: 200_000,
+};
+
+export const DEFAULT_WATERFILL_STRATEGY: StrategySpec = {
+  kind: 'water_fill_persistent',
+  lookback_days: 7,
+  apr_cap_pct: 40,
+  vol_penalty: 0.25,
+  vote_flow_beta: 0.2,
+  vote_flow_7d_inflow_beta: 0.15,
+  calendar_stock_haircut: 0.5,
+  lock_days: 3,
+  min_tvl_usd: 50_000,
+  min_votes_aero: 200_000,
+  max_weight_per_pool: 0.34,
+  min_weight: 0.015,
+  max_pools: 25,
 };
 
 export const COMPETITOR_PALETTE = [
@@ -301,6 +342,8 @@ export function formatCompetitorLabel(spec: CompetitorSpec): string {
       break;
     case 'default_strategy':
       return 'Wingman';
+    case 'water_fill_persistent':
+      return 'Wingman WaterFill';
   }
 
   const cadence = `${spec.tranches}T/${spec.cooldown_hours}h`;

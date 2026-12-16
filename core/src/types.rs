@@ -136,6 +136,23 @@ impl UtcDay {
         Self(self.0 + 1)
     }
 
+    #[must_use]
+    pub const fn add_days(self, delta: i32) -> Self {
+        Self(self.0 + delta)
+    }
+
+    /// ISO weekday index (`0 = Monday .. 4 = Friday, 5 = Saturday, 6 = Sunday`).
+    #[must_use]
+    pub const fn weekday_mon0(self) -> u8 {
+        // 1970-01-01 (day 0) was Thursday (3).
+        (self.0 + 3).rem_euclid(7) as u8
+    }
+
+    #[must_use]
+    pub const fn is_weekend(self) -> bool {
+        self.weekday_mon0() >= 5
+    }
+
     pub fn parse_iso(raw: &str) -> Result<Self, TypeError> {
         let mut parts = raw.trim().split('-');
         let (Some(y_str), Some(m_str), Some(d_str), None) =
@@ -258,6 +275,16 @@ mod tests {
         assert_eq!(leap.to_iso(), "2024-02-29");
         assert!(UtcDay::parse_iso("2026-02-29").is_err());
         assert!(UtcDay::parse_iso("2026-13-01").is_err());
+
+        // Weekday checks: 2026-10-22 = Thu (3), 2026-12-12 = Sat (5), 2026-12-13 = Sun (6), 2026-12-14 = Mon (0)
+        assert_eq!(UtcDay::parse_iso("2026-10-22").unwrap().weekday_mon0(), 3);
+        assert!(!UtcDay::parse_iso("2026-10-22").unwrap().is_weekend());
+        assert_eq!(UtcDay::parse_iso("2026-12-12").unwrap().weekday_mon0(), 5);
+        assert!(UtcDay::parse_iso("2026-12-12").unwrap().is_weekend());
+        assert_eq!(UtcDay::parse_iso("2026-12-13").unwrap().weekday_mon0(), 6);
+        assert!(UtcDay::parse_iso("2026-12-13").unwrap().is_weekend());
+        assert_eq!(UtcDay::parse_iso("2026-12-14").unwrap().weekday_mon0(), 0);
+        assert!(!UtcDay::parse_iso("2026-12-14").unwrap().is_weekend());
     }
 
     #[test]

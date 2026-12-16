@@ -590,4 +590,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn legacy_default_strategy_json_deserializes_with_v2_defaults() {
+        let legacy = r#"{
+            "kind": "default_strategy",
+            "top_n": 3,
+            "lookback_days": 7,
+            "apr_cap_pct": 60.0,
+            "vol_penalty": 0.25,
+            "vote_flow_beta": 0.20,
+            "min_tvl_usd": 50000.0,
+            "min_votes_aero": 200000.0
+        }"#;
+        let parsed: StrategySpec = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            StrategySpec::DefaultStrategy {
+                vote_flow_7d_inflow_beta,
+                calendar_stock_haircut,
+                lock_days,
+                ..
+            } => {
+                assert!((vote_flow_7d_inflow_beta - 0.15).abs() < 1e-9);
+                assert!((calendar_stock_haircut - 0.50).abs() < 1e-9);
+                assert_eq!(lock_days, 3);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
 }

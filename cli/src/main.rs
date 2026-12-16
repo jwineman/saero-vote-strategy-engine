@@ -4,8 +4,9 @@ use aero_autovoter_core::engine::{BacktestRequest, CompetitorSpec, CompoundingMo
 use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
-    DEFAULT_STAKE_AERO, NftStake, StrategySpec, assign_weights_across_nfts, recommend_weights,
-    weights_to_integer_pct,
+    DEFAULT_STAKE_AERO, NftStake, StrategySpec, assign_weights_across_nfts,
+    default_waterfill_strategy, forward_lockup_calendar, recommend_weights,
+    recommended_scale_params, weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -424,6 +425,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             } else {
                 LiquidationModel::default()
             };
+            let (auto_top_n, auto_tranches) = recommended_scale_params(initial_aero);
             let req = BacktestRequest {
                 initial_aero,
                 start_day: None,
@@ -431,18 +433,30 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 liquidation,
                 competitors: vec![
                     CompetitorSpec::Simulated {
-                        id: "risk_adj_persistent_3".to_string(),
-                        label: "Risk-Adj Persistent (Top 3, 1T)".to_string(),
+                        id: "wingman_v2_pure".to_string(),
+                        label: format!("Wingman V2 Pure (Top {auto_top_n}, {auto_tranches}T)"),
                         policy: StrategySpec::DefaultStrategy {
-                            top_n: 3,
+                            top_n: auto_top_n,
                             lookback_days: 7,
-                            apr_cap_pct: 60.0,
+                            apr_cap_pct: 40.0,
                             vol_penalty: 0.25,
                             vote_flow_beta: 0.20,
+                            vote_flow_7d_inflow_beta: 0.15,
+                            calendar_stock_haircut: 0.50,
+                            lock_days: 3,
                             min_tvl_usd: 50_000.0,
                             min_votes_aero: 200_000.0,
                         },
-                        tranches: NonZeroUsize::new(1).ok_or("invalid tranches")?,
+                        tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
+                        cooldown_hours: 72,
+                        compounding: CompoundingMode::PayoutUsdc,
+                        protocol_fee: Bps::ZERO,
+                    },
+                    CompetitorSpec::Simulated {
+                        id: "wingman_v2_waterfill".to_string(),
+                        label: format!("Wingman V2 WaterFill ({auto_tranches}T)"),
+                        policy: default_waterfill_strategy(),
+                        tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
                         cooldown_hours: 72,
                         compounding: CompoundingMode::PayoutUsdc,
                         protocol_fee: Bps::ZERO,
@@ -591,21 +605,19 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             let latest = history.market_days.last().ok_or("empty market history")?;
             let stake_usd = resolved_stake * latest.aero_price_usd;
-            let chosen_top_n = top_n.unwrap_or(if stake_usd < 15_000.0 {
-                3
-            } else if stake_usd < 50_000.0 {
-                4
-            } else {
-                5
-            });
-            let recommended_tranches = if stake_usd >= 50_000.0 { 3 } else { 1 };
+            let (auto_top_n, recommended_tranches) = recommended_scale_params(resolved_stake);
+            let chosen_top_n = top_n.unwrap_or(auto_top_n);
+            let (_, weekend_days_ahead) = forward_lockup_calendar(latest.day, 3);
 
             let spec = StrategySpec::DefaultStrategy {
                 top_n: chosen_top_n,
                 lookback_days,
-                apr_cap_pct: 60.0,
+                apr_cap_pct: 40.0,
                 vol_penalty: 0.25,
                 vote_flow_beta,
+                vote_flow_7d_inflow_beta: 0.15,
+                calendar_stock_haircut: 0.50,
+                lock_days: 3,
                 min_tvl_usd: 50_000.0,
                 min_votes_aero: 200_000.0,
             };
@@ -701,12 +713,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     }
                 );
                 println!(
-                    "  Combined Voting Power: {:.2} sAERO (~${:.0} @ ${:.4}/AERO) | Top-{} | Rec. Tranches: {} (72h cooldown)",
+                    "  Combined Voting Power: {:.2} sAERO (~${:.0} @ ${:.4}/AERO) | Top-{} | Rec. Tranches: {} (72h cooldown; {}/3d weekend ahead)",
                     resolved_stake,
                     stake_usd,
                     latest.aero_price_usd,
                     chosen_top_n,
-                    recommended_tranches
+                    recommended_tranches,
+                    weekend_days_ahead
                 );
                 println!(
                     "  {:24} | {:>7} | {:>12} | {:>11} | {:>10} | {}",
