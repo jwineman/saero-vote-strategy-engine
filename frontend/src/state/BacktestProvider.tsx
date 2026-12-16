@@ -347,6 +347,17 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
             policy: { ...c.policy, top_n },
           });
         }
+        if (
+          c.kind === 'simulated' &&
+          c.policy.kind === 'water_fill_persistent' &&
+          c.tranches !== tranches
+        ) {
+          changed = true;
+          return withDeterministicLabel({
+            ...c,
+            tranches,
+          });
+        }
         return c;
       });
       return changed ? next : prev;
