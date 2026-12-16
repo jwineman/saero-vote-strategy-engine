@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "indexer", "cli", "worker"]
+members = ["core", "indexer", "cli", "worker", "wasm-core"]
 resolver = "2"
 
 [workspace.package]

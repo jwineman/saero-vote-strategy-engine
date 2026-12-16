@@ -7,12 +7,17 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { fetchAudit, fetchHealth, httpAeroProvider } from '../api';
 import {
-  fetchAudit,
-  fetchHealth,
-  httpAeroProvider,
-  runBacktestApi,
-} from '../api';
+  createDefaultPipeline,
+  DEFAULT_EQUAL_WEIGHT_CODE,
+  DEFAULT_WATERFILL_CODE,
+  loadStoredPipeline,
+  saveStoredPipeline,
+  type AllocatorPreset,
+  type FilterPipelineConfig,
+} from '../engine/filters';
+import { wasmEngineClient } from '../engine/wasmEngineClient';
 import {
   DEFAULT_STAKE_AERO,
   DEFAULT_STRATEGY,
@@ -133,6 +138,8 @@ export interface BacktestContextValue {
     /** `null` = All NFTs (aggregate wallet voting power); `number` = single NFT */
     selectedNftId: number | null;
     autoScale: boolean;
+    filterPipeline: FilterPipelineConfig;
+    wasmElapsedMs: number | null;
   };
   actions: {
     setInitialAero: (aero: number) => void;
@@ -144,6 +151,11 @@ export interface BacktestContextValue {
     updatePrimaryStrategy: (
       updater: (current: SimulatedCompetitor) => SimulatedCompetitor,
     ) => void;
+    updateFilterPipeline: (
+      updater: (current: FilterPipelineConfig) => FilterPipelineConfig,
+    ) => void;
+    switchAllocatorPreset: (preset: AllocatorPreset) => void;
+    resetFilterPipeline: () => void;
     loadWallet: (address: string, forceRefresh?: boolean) => Promise<void>;
     clearWallet: () => void;
     loadSingleNft: (tokenId: number) => Promise<void>;
@@ -194,7 +206,54 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
   const [walletError, setWalletError] = useState<string | null>(null);
   const [selectedNftId, setSelectedNftId] = useState<number | null>(null);
   const [autoScale, setAutoScale] = useState<boolean>(true);
+  const [filterPipeline, setFilterPipeline] = useState<FilterPipelineConfig>(
+    () => loadStoredPipeline(),
+  );
+  const [wasmElapsedMs, setWasmElapsedMs] = useState<number | null>(null);
   const didBootWalletRef = useRef(false);
+
+  const updateFilterPipeline = useCallback(
+    (updater: (current: FilterPipelineConfig) => FilterPipelineConfig) => {
+      setFilterPipeline((prev) => {
+        const next = updater(prev);
+        saveStoredPipeline(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const switchAllocatorPreset = useCallback(
+    (preset: AllocatorPreset) => {
+      updateFilterPipeline((cur) => ({
+        ...cur,
+        allocator: {
+          preset,
+          code:
+            preset === 'water_fill'
+              ? DEFAULT_WATERFILL_CODE
+              : DEFAULT_EQUAL_WEIGHT_CODE,
+        },
+      }));
+      setCompetitors((prev) =>
+        prev.map((c) => {
+          if (c.kind !== 'simulated') return c;
+          const label = preset === 'water_fill' ? 'Wingman WaterFill' : 'Wingman';
+          return { ...c, label };
+        }),
+      );
+    },
+    [updateFilterPipeline],
+  );
+
+  const resetFilterPipeline = useCallback(() => {
+    const fresh = createDefaultPipeline();
+    saveStoredPipeline(fresh);
+    setFilterPipeline(fresh);
+    setCompetitors((prev) =>
+      prev.map((c) => (c.kind === 'simulated' ? { ...c, label: 'Wingman' } : c)),
+    );
+  }, []);
 
   const refresh = useCallback(() => {
     setRefreshTick((t) => t + 1);
@@ -410,16 +469,50 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     setError(null);
 
-    runBacktestApi({
-      initial_aero: initialAero,
-      start_day: null,
-      end_day: null,
-      liquidation,
-      competitors,
-    })
-      .then((res) => {
+    const primary = competitors.find((c) => c.kind === 'simulated');
+    const includeFortyAcres = competitors.some(
+      (c) => c.kind === 'observed' && c.voter.kind === 'forty_acres',
+    );
+    const includeAutopilot = competitors.some(
+      (c) => c.kind === 'observed' && c.voter.kind === 'autopilot',
+    );
+    const topN =
+      primary && primary.policy.kind === 'default_strategy'
+        ? primary.policy.top_n
+        : recommendedScaleParams(initialAero).top_n;
+    const lockDays =
+      primary &&
+      (primary.policy.kind === 'default_strategy' ||
+        primary.policy.kind === 'water_fill_persistent')
+        ? (primary.policy.lock_days ?? 3)
+        : 3;
+
+    wasmEngineClient
+      .runLocalBacktest({
+        initialAero,
+        startDay: null,
+        endDay: null,
+        liquidation,
+        label:
+          filterPipeline.allocator.preset === 'water_fill'
+            ? 'Wingman WaterFill'
+            : 'Wingman',
+        tranches: primary?.tranches ?? 1,
+        cooldownHours: primary?.cooldown_hours ?? 72,
+        compounding: primary?.compounding ?? 'payout_usdc',
+        protocolFee: primary?.protocol_fee ?? 0,
+        topN,
+        lockDays,
+        probeMode: filterPipeline.allocator.preset === 'water_fill',
+        includeFortyAcres,
+        includeAutopilot,
+        filters: filterPipeline.filters,
+        allocator: filterPipeline.allocator,
+      })
+      .then(({ response, elapsedMs }) => {
         if (!cancelled) {
-          setResult(res);
+          setResult(response);
+          setWasmElapsedMs(elapsedMs);
           setLoading(false);
         }
       })
@@ -433,7 +526,7 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [initialAero, competitors, liquidation, refreshTick]);
+  }, [initialAero, competitors, liquidation, filterPipeline, refreshTick]);
 
   return (
     <BacktestContext
@@ -457,6 +550,8 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
           walletError,
           selectedNftId,
           autoScale,
+          filterPipeline,
+          wasmElapsedMs,
         },
         actions: {
           setInitialAero,
@@ -466,6 +561,9 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
           addCompetitor,
           removeCompetitor,
           updatePrimaryStrategy,
+          updateFilterPipeline,
+          switchAllocatorPreset,
+          resetFilterPipeline,
           loadWallet,
           clearWallet,
           loadSingleNft,

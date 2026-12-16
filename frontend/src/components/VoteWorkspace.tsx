@@ -12,7 +12,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { httpAeroProvider } from '../api';
+import { wasmEngineClient } from '../engine/wasmEngineClient';
 import { useBacktest } from '../state/BacktestProvider';
 import {
   DEFAULT_STRATEGY,
@@ -83,8 +83,14 @@ export function VoteWorkspace() {
 
   const [recommendation, setRecommendation] =
     useState<VoteRecommendation | null>(null);
+  const [recElapsedMs, setRecElapsedMs] = useState<number | null>(null);
   const [loadingRec, setLoadingRec] = useState(false);
   const [recError, setRecError] = useState<string | null>(null);
+  const { filterPipeline, liquidation } = backtestState;
+  const enabledFilterCount = useMemo(
+    () => filterPipeline.filters.filter((f) => f.enabled).length,
+    [filterPipeline.filters],
+  );
 
   const [checkedPools, setCheckedPools] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -152,23 +158,23 @@ export function VoteWorkspace() {
     setRecError(null);
     setCheckedPools({});
 
-    const strategy: StrategySpec =
-      activeStrategy.kind === 'water_fill_persistent'
-        ? { ...activeStrategy, lock_days: lockDays }
-        : activeStrategy.kind === 'default_strategy'
-          ? { ...activeStrategy, top_n: topN, lock_days: lockDays }
-          : { ...activeStrategy, top_n: topN };
-
-    httpAeroProvider
-      .fetchRecommendation({
-        token_id: selectedNft.token_id,
-        stake_aero: selectedNft.voting_power_aero,
-        current_allocations: selectedNft.current_allocations,
-        strategy,
-        use_live_votes: true,
+    wasmEngineClient
+      .runLocalRecommendation({
+        stakeAero: selectedNft.voting_power_aero,
+        currentAllocations: selectedNft.current_allocations,
+        liquidation,
+        topN,
+        lockDays,
+        probeMode: filterPipeline.allocator.preset === 'water_fill',
+        useLiveVotes: true,
+        filters: filterPipeline.filters,
+        allocator: filterPipeline.allocator,
       })
-      .then((rec) => {
-        if (!cancelled) setRecommendation(rec);
+      .then(({ recommendation: rec, elapsedMs }) => {
+        if (!cancelled) {
+          setRecommendation(rec);
+          setRecElapsedMs(elapsedMs);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) {
@@ -182,7 +188,7 @@ export function VoteWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [selectedNft, topN, lockDays, activeStrategy]);
+  }, [selectedNft, topN, lockDays, filterPipeline, liquidation]);
 
   const copyText = useCallback((key: string, text: string) => {
     void navigator.clipboard.writeText(text);
@@ -302,6 +308,10 @@ export function VoteWorkspace() {
                     Live Base Votes
                   </span>
                 )}
+                <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-[#0B0D10] px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                  Local WASM · {enabledFilterCount} Filters
+                  {recElapsedMs !== null ? ` · ${recElapsedMs}ms` : ''}
+                </span>
               </div>
               <p className="mt-1 text-xs text-slate-400">
                 Stack:{' '}
@@ -315,7 +325,7 @@ export function VoteWorkspace() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              {activeStrategy.kind !== 'water_fill_persistent' && (
+              {filterPipeline.allocator.preset !== 'water_fill' && (
                 <div className="flex items-center gap-1 text-xs text-slate-400">
                   <span className="mr-0.5">Pools:</span>
                   {[1, 2, 3, 4, 6, 8, 12].map((n) => (
