@@ -228,10 +228,49 @@ async fn live_votes(State(state): State<AppState>) -> Result<Json<serde_json::Va
     })))
 }
 
+fn sanitize_csv_field(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            ',' | '\r' | '\n' => ' ',
+            '"' => '\'',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.starts_with(['=', '+', '-', '@', '\t']) {
+        format!("'{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 async fn backtest(
     State(state): State<AppState>,
     Json(req): Json<BacktestRequest>,
 ) -> Result<Json<BacktestApiResponse>, ApiError> {
+    if req.competitors.len() > 16 {
+        return Err(ApiError::BadRequest(
+            "at most 16 competitors are allowed per backtest".to_string(),
+        ));
+    }
+    for comp in &req.competitors {
+        if let CompetitorSpec::Simulated {
+            tranches,
+            cooldown_hours,
+            ..
+        } = comp
+        {
+            if tranches.get() > 14 {
+                return Err(ApiError::BadRequest("tranches must be <= 14".to_string()));
+            }
+            if *cooldown_hours == 0 || *cooldown_hours > 720 {
+                return Err(ApiError::BadRequest(
+                    "cooldown_hours must be between 1 and 720".to_string(),
+                ));
+            }
+        }
+    }
     let store = LocalFileSnapshotStore::new(&state.data_dir);
     let history = store
         .load_compacted()
@@ -483,7 +522,7 @@ async fn mining_pools(
             "day,pool_id,symbol,kind,fee_tier_bps,tvl_usd,total_votes_aero,fee_usd,bribe_usd,latest_net_apr_pct,median_7d_net_apr_pct,apr_7d_stdev_pct,vote_flow_3d_pct,forty_acres_weight_pct,autopilot_weight_pct\n",
         );
         for r in &rows {
-            let sym = r.symbol.replace(',', " ");
+            let sym = sanitize_csv_field(&r.symbol);
             let vf = r
                 .vote_flow_3d_pct
                 .map_or_else(String::new, |v| format!("{v:.2}"));
@@ -658,5 +697,16 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn sanitize_csv_field_neutralizes_formula_and_row_injection() {
+        assert_eq!(sanitize_csv_field("WETH / USDC (CL)"), "WETH / USDC (CL)");
+        assert_eq!(
+            sanitize_csv_field("=HYPERLINK(\"http://evil\", \"click\")"),
+            "'=HYPERLINK('http://evil'  'click')"
+        );
+        assert_eq!(sanitize_csv_field("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+        assert_eq!(sanitize_csv_field("TOK\r\nFAKE,ROW"), "TOK  FAKE ROW");
     }
 }
