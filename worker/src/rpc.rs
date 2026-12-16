@@ -2,9 +2,9 @@
 //! and shared pure-Rust ABI codecs from `aero_autovoter_core::abi`.
 
 use aero_autovoter_core::abi::{
-    LEAF_VOTER, LiveNftState, NftCustody, PORTFOLIO_MANAGER, SAERO_VE, V3GaugeEntry,
-    decode_abi_address, decode_abi_address_array, pad_addr, pad_u256, parse_u256_f64,
-    parse_u256_u64, selector,
+    LEAF_VOTER, LiveNftState, MULTICALL3, NftCustody, PORTFOLIO_MANAGER, SAERO_VE, V3GaugeEntry,
+    decode_abi_address, decode_abi_address_array, decode_multicall3_aggregate3,
+    encode_multicall3_aggregate3, pad_addr, pad_u256, parse_u256_f64, parse_u256_u64, selector,
 };
 use aero_autovoter_core::types::{Address, PoolId};
 use futures_util::StreamExt;
@@ -111,105 +111,31 @@ impl WorkerRpcPool {
         calls: &[(S, String)],
         block_tag: &str,
     ) -> Result<Vec<Option<String>>, String> {
-        // Use 40-call JSON-RPC batches on dedicated RPCs (Alchemy/BASE_RPC_URL) so large
-        // multi-NFT wallets stay well under both Alchemy batch limits and Cloudflare's 50-subrequest cap.
-        let has_dedicated_rpc = self
-            .urls
-            .first()
-            .is_some_and(|u| u != DEFAULT_BASE_RPC && u != FALLBACK_DRPC);
-        let chunk_size = if has_dedicated_rpc { 40 } else { 20 };
-        let mut out = vec![None; calls.len()];
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Execute up to 80 calls inside a SINGLE Multicall3.aggregate3 eth_call so large
+        // multi-NFT wallets consume ~8 subrequests total instead of 40+ JSON-RPC batches.
+        let chunk_size = 80;
+        let mut out = Vec::with_capacity(calls.len());
 
-        for (start, chunk) in calls.chunks(chunk_size).enumerate() {
-            let base_id = start * chunk_size;
-            let mut pending: Vec<usize> = (0..chunk.len()).collect();
-
-            // Try primary URL first, then fallbacks only if calls remain pending.
-            for attempt in 0..self.urls.len().max(2) {
-                if pending.is_empty() {
-                    break;
-                }
-                let url = &self.urls[attempt % self.urls.len()];
-                let payload: Value = Value::Array(
-                    pending
-                        .iter()
-                        .map(|&idx| {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": base_id + idx,
-                                "method": "eth_call",
-                                "params": [{"to": chunk[idx].0.as_ref(), "data": chunk[idx].1}, block_tag],
-                            })
-                        })
-                        .collect(),
-                );
-
-                let mut next_pending = Vec::new();
-                match self.post_json(url, &payload).await {
-                    Ok(Value::Array(items)) => {
-                        let mut by_id: HashMap<usize, Value> = HashMap::new();
-                        for item in items {
-                            if let Some(id) = item.get("id").and_then(Value::as_u64) {
-                                by_id.insert(id as usize, item);
-                            }
-                        }
-                        for idx in pending {
-                            match by_id.get(&(base_id + idx)) {
-                                Some(it) if it.get("result").and_then(Value::as_str).is_some() => {
-                                    out[base_id + idx] = it
-                                        .get("result")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string);
-                                }
-                                Some(it)
-                                    if it.get("error").is_some() && !is_retryable_rpc_error(it) =>
-                                {
-                                    // Deterministic EVM call error / revert (e.g. unimplemented selector): do not retry.
-                                    out[base_id + idx] = None;
-                                }
-                                _ => next_pending.push(idx),
-                            }
-                        }
-                    }
-                    _ => next_pending = pending,
-                }
-                pending = next_pending;
-            }
-            if !pending.is_empty() {
-                return Err(format!(
-                    "upstream RPC batch failed ({} of {} calls unresolved)",
-                    pending.len(),
-                    chunk.len()
-                ));
-            }
+        for chunk in calls.chunks(chunk_size) {
+            let calldata = encode_multicall3_aggregate3(chunk);
+            let res = self
+                .rpc_single(
+                    "eth_call",
+                    json!([{"to": MULTICALL3, "data": calldata}, block_tag]),
+                )
+                .await?;
+            let decoded = decode_multicall3_aggregate3(
+                res.get("result").and_then(Value::as_str),
+                chunk.len(),
+            )
+            .ok_or_else(|| "failed to decode Multicall3.aggregate3 response".to_string())?;
+            out.extend(decoded);
         }
         Ok(out)
     }
-}
-
-fn is_retryable_rpc_error(item: &Value) -> bool {
-    let Some(err) = item.get("error") else {
-        return false;
-    };
-    if let Some(code) = err.get("code").and_then(Value::as_i64)
-        && matches!(code, 429 | -32005 | -32097 | -32098 | -32016)
-    {
-        return true;
-    }
-    err.get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|msg| {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("rate")
-                || lower.contains("too many")
-                || lower.contains("limit")
-                || lower.contains("timeout")
-                || lower.contains("capacity")
-                || lower.contains("compute unit")
-                || lower.contains("overload")
-                || lower.contains("busy")
-                || lower.contains("temporarily")
-        })
 }
 
 fn read_env_str(env: &Env, key: &str) -> Option<String> {
