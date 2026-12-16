@@ -60,7 +60,26 @@ function WalletScopeSummaryBanner() {
   }
 
   if (activeNfts.length === 0) {
-    return null;
+    if (!walletAddress || walletAsOfTs === null) {
+      return null;
+    }
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-xs text-slate-400">
+        <div className="flex items-center gap-2">
+          <Wallet className="h-3.5 w-3.5 text-slate-500" />
+          <span>
+            No active sAERO NFTs found for{' '}
+            <span className="font-mono text-slate-300">
+              {walletAddress.slice(0, 6)}…{walletAddress.slice(-4)}
+            </span>
+          </span>
+        </div>
+        <span className="rounded-full border border-white/10 bg-slate-950 px-2 py-0.5 text-[11px]">
+          {walletCached ? 'Cached' : 'Live'} ·{' '}
+          {new Date(walletAsOfTs * 1000).toLocaleString()}
+        </span>
+      </div>
+    );
   }
 
   return (

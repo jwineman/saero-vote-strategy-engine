@@ -9,7 +9,6 @@ use aero_autovoter_core::abi::{
 use aero_autovoter_core::types::{Address, PoolId};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit};
 
@@ -19,7 +18,6 @@ const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap on upstream 
 
 pub struct WorkerRpcPool {
     urls: Vec<String>,
-    cursor: Cell<usize>,
 }
 
 impl WorkerRpcPool {
@@ -39,16 +37,7 @@ impl WorkerRpcPool {
                 urls.push(fallback.to_string());
             }
         }
-        Self {
-            urls,
-            cursor: Cell::new(0),
-        }
-    }
-
-    fn next_url(&self) -> &str {
-        let idx = self.cursor.get();
-        self.cursor.set(idx.wrapping_add(1));
-        &self.urls[idx % self.urls.len()]
+        Self { urls }
     }
 
     async fn post_json(&self, url: &str, payload: &Value) -> Result<Value, String> {
@@ -99,10 +88,9 @@ impl WorkerRpcPool {
             "method": method,
             "params": params,
         });
-        let attempts = (self.urls.len() * 2).max(3);
         let mut last_err = format!("RPC pool exhausted: method {method} failed");
-        for _ in 0..attempts {
-            let url = self.next_url();
+        // Primary-first: always try urls[0] (Alchemy/BASE_RPC_URL) before public fallbacks.
+        for url in &self.urls {
             match self.post_json(url, &payload).await {
                 Ok(val) if val.get("result").is_some() => return Ok(val),
                 Ok(val) => {
@@ -123,18 +111,25 @@ impl WorkerRpcPool {
         calls: &[(S, String)],
         block_tag: &str,
     ) -> Result<Vec<Option<String>>, String> {
-        let chunk_size = 20;
+        // Use 100-call JSON-RPC batches when a dedicated RPC (Alchemy/BASE_RPC_URL) is
+        // configured so large multi-NFT wallets stay well under Cloudflare's subrequest cap.
+        let has_dedicated_rpc = self
+            .urls
+            .first()
+            .is_some_and(|u| u != DEFAULT_BASE_RPC && u != FALLBACK_DRPC);
+        let chunk_size = if has_dedicated_rpc { 100 } else { 25 };
         let mut out = vec![None; calls.len()];
 
         for (start, chunk) in calls.chunks(chunk_size).enumerate() {
             let base_id = start * chunk_size;
             let mut pending: Vec<usize> = (0..chunk.len()).collect();
 
-            for _attempt in 0..4 {
+            // Try primary URL first, then fallbacks only if calls remain pending.
+            for attempt in 0..self.urls.len().max(2) {
                 if pending.is_empty() {
                     break;
                 }
-                let url = self.next_url();
+                let url = &self.urls[attempt % self.urls.len()];
                 let payload: Value = Value::Array(
                     pending
                         .iter()
@@ -183,6 +178,13 @@ impl WorkerRpcPool {
                     _ => next_pending = pending,
                 }
                 pending = next_pending;
+            }
+            if !pending.is_empty() {
+                return Err(format!(
+                    "upstream RPC batch failed ({} of {} calls unresolved)",
+                    pending.len(),
+                    chunk.len()
+                ));
             }
         }
         Ok(out)
