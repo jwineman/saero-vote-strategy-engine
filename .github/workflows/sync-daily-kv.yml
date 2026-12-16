@@ -1,0 +1,191 @@
+name: Sync Daily Cloudflare KV Data
+
+on:
+  schedule:
+    # Run daily at 00:30 UTC (30 minutes after UTC midnight finalization on Base).
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+    inputs:
+      max_days:
+        description: 'Maximum finalized UTC days to catch up in this run'
+        required: false
+        default: '14'
+        type: string
+      dry_run:
+        description: 'Run sync and audit without uploading back to Cloudflare KV'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sync:
+    name: Sync Finalized Base Data to Cloudflare KV
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    concurrency:
+      group: sync-daily-kv
+      cancel-in-progress: false
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Cloudflare KV & RPC configuration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ vars.CLOUDFLARE_KV_NAMESPACE_ID || secrets.CLOUDFLARE_KV_NAMESPACE_ID }}
+          ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$CLOUDFLARE_KV_NAMESPACE_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, or CLOUDFLARE_KV_NAMESPACE_ID."
+            exit 1
+          fi
+          if [ -z "$ALCHEMY_API_KEY" ] && [ -z "$BASE_RPC_URL" ]; then
+            echo "::notice::Neither ALCHEMY_API_KEY nor BASE_RPC_URL is configured; falling back to public Base RPC endpoints."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+
+      - name: Install root Wrangler CLI
+        run: npm ci
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Pull current snapshot & gauge registry from Cloudflare KV
+        id: pull
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ vars.CLOUDFLARE_KV_NAMESPACE_ID || secrets.CLOUDFLARE_KV_NAMESPACE_ID }}
+        run: |
+          npm run pull:cf -- --remote
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const snap = JSON.parse(fs.readFileSync("data/index/compacted_v1.json", "utf8"));
+            const marketDays = snap.market_days.length;
+            const voterDays = snap.voter_days.length;
+            const lastDay = marketDays > 0
+              ? new Date(snap.market_days[marketDays - 1].day * 86_400_000).toISOString().slice(0, 10)
+              : "n/a";
+            const gaugesHash = fs.existsSync("data/registry/v3_gauges.json")
+              ? crypto.createHash("sha256").update(fs.readFileSync("data/registry/v3_gauges.json")).digest("hex")
+              : "";
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `prev_market_days=${marketDays}\n`);
+            fs.appendFileSync(out, `prev_voter_days=${voterDays}\n`);
+            fs.appendFileSync(out, `prev_last_day=${lastDay}\n`);
+            fs.appendFileSync(out, `prev_gauges_hash=${gaugesHash}\n`);
+          '
+
+      - name: Sync missing finalized UTC days from Base archive RPC
+        env:
+          ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
+          RAW_MAX_DAYS: ${{ inputs.max_days || '14' }}
+        run: |
+          if ! [[ "$RAW_MAX_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::max_days must be a positive integer (got '$RAW_MAX_DAYS')."
+            exit 1
+          fi
+          cargo run --locked --release -p aero-autovoter-cli -- sync-latest --max-days "$RAW_MAX_DAYS"
+
+      - name: Audit updated compacted snapshot
+        id: audit
+        env:
+          PREV_MARKET_DAYS: ${{ steps.pull.outputs.prev_market_days }}
+          PREV_VOTER_DAYS: ${{ steps.pull.outputs.prev_voter_days }}
+          PREV_GAUGES_HASH: ${{ steps.pull.outputs.prev_gauges_hash }}
+        run: |
+          cargo run --locked --release -p aero-autovoter-cli -- audit
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const snap = JSON.parse(fs.readFileSync("data/index/compacted_v1.json", "utf8"));
+            const marketDays = snap.market_days.length;
+            const voterDays = snap.voter_days.length;
+            const firstDay = marketDays > 0
+              ? new Date(snap.market_days[0].day * 86_400_000).toISOString().slice(0, 10)
+              : "n/a";
+            const lastDay = marketDays > 0
+              ? new Date(snap.market_days[marketDays - 1].day * 86_400_000).toISOString().slice(0, 10)
+              : "n/a";
+            const gaugesHash = fs.existsSync("data/registry/v3_gauges.json")
+              ? crypto.createHash("sha256").update(fs.readFileSync("data/registry/v3_gauges.json")).digest("hex")
+              : "";
+            const prevMarket = Number(process.env.PREV_MARKET_DAYS);
+            const prevVoter = Number(process.env.PREV_VOTER_DAYS);
+            const changed =
+              marketDays > prevMarket ||
+              voterDays > prevVoter ||
+              (gaugesHash && gaugesHash !== process.env.PREV_GAUGES_HASH);
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `new_market_days=${marketDays}\n`);
+            fs.appendFileSync(out, `new_voter_days=${voterDays}\n`);
+            fs.appendFileSync(out, `first_day=${firstDay}\n`);
+            fs.appendFileSync(out, `new_last_day=${lastDay}\n`);
+            fs.appendFileSync(out, `changed=${changed ? "true" : "false"}\n`);
+          '
+
+      - name: Upload updated snapshot & gauge registry to Cloudflare KV
+        if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && steps.audit.outputs.changed == 'true' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_KV_NAMESPACE_ID: ${{ vars.CLOUDFLARE_KV_NAMESPACE_ID || secrets.CLOUDFLARE_KV_NAMESPACE_ID }}
+          PREV_MARKET_DAYS: ${{ steps.pull.outputs.prev_market_days }}
+          PREV_VOTER_DAYS: ${{ steps.pull.outputs.prev_voter_days }}
+        run: |
+          npm run seed:cf -- --remote \
+            --min-market-days "$PREV_MARKET_DAYS" \
+            --min-voter-days "$PREV_VOTER_DAYS"
+
+      - name: Write job summary
+        env:
+          PREV_MARKET_DAYS: ${{ steps.pull.outputs.prev_market_days }}
+          PREV_VOTER_DAYS: ${{ steps.pull.outputs.prev_voter_days }}
+          PREV_LAST_DAY: ${{ steps.pull.outputs.prev_last_day }}
+          NEW_MARKET_DAYS: ${{ steps.audit.outputs.new_market_days }}
+          NEW_VOTER_DAYS: ${{ steps.audit.outputs.new_voter_days }}
+          FIRST_DAY: ${{ steps.audit.outputs.first_day }}
+          NEW_LAST_DAY: ${{ steps.audit.outputs.new_last_day }}
+          CHANGED: ${{ steps.audit.outputs.changed }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          {
+            echo "### Daily Cloudflare KV Sync Summary"
+            echo ""
+            echo "| Metric | Before | After |"
+            echo "| --- | --- | --- |"
+            echo "| Market days | ${PREV_MARKET_DAYS} | ${NEW_MARKET_DAYS} |"
+            echo "| Observed voter days | ${PREV_VOTER_DAYS} | ${NEW_VOTER_DAYS} |"
+            echo "| Coverage | ${FIRST_DAY} → ${PREV_LAST_DAY} | ${FIRST_DAY} → ${NEW_LAST_DAY} |"
+            echo ""
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Mode: **Dry run** (no KV upload performed)."
+            elif [ "$CHANGED" = "true" ]; then
+              echo "Status: **Uploaded updated \`snapshot:compacted_v1\` & \`registry:v3_gauges\` to Cloudflare KV.**"
+            else
+              echo "Status: **Already up to date** (no KV write needed)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
