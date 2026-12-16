@@ -111,13 +111,13 @@ impl WorkerRpcPool {
         calls: &[(S, String)],
         block_tag: &str,
     ) -> Result<Vec<Option<String>>, String> {
-        // Use 100-call JSON-RPC batches when a dedicated RPC (Alchemy/BASE_RPC_URL) is
-        // configured so large multi-NFT wallets stay well under Cloudflare's subrequest cap.
+        // Use 40-call JSON-RPC batches on dedicated RPCs (Alchemy/BASE_RPC_URL) so large
+        // multi-NFT wallets stay well under both Alchemy batch limits and Cloudflare's 50-subrequest cap.
         let has_dedicated_rpc = self
             .urls
             .first()
             .is_some_and(|u| u != DEFAULT_BASE_RPC && u != FALLBACK_DRPC);
-        let chunk_size = if has_dedicated_rpc { 100 } else { 25 };
+        let chunk_size = if has_dedicated_rpc { 40 } else { 20 };
         let mut out = vec![None; calls.len()];
 
         for (start, chunk) in calls.chunks(chunk_size).enumerate() {
@@ -161,14 +161,8 @@ impl WorkerRpcPool {
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                 }
-                                Some(it)
-                                    if it
-                                        .get("error")
-                                        .and_then(|e| e.get("code"))
-                                        .and_then(Value::as_i64)
-                                        == Some(3) =>
-                                {
-                                    // Execution revert: do not retry.
+                                Some(it) if is_evm_revert_error(it) => {
+                                    // Execution revert (code 3 or -32000 revert message): do not retry.
                                     out[base_id + idx] = None;
                                 }
                                 _ => next_pending.push(idx),
@@ -189,6 +183,23 @@ impl WorkerRpcPool {
         }
         Ok(out)
     }
+}
+
+fn is_evm_revert_error(item: &Value) -> bool {
+    let Some(err) = item.get("error") else {
+        return false;
+    };
+    if err.get("code").and_then(Value::as_i64) == Some(3) {
+        return true;
+    }
+    err.get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("revert")
+                || lower.contains("invalid opcode")
+                || lower.contains("out of gas")
+        })
 }
 
 fn read_env_str(env: &Env, key: &str) -> Option<String> {
