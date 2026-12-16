@@ -28,6 +28,8 @@ import {
 interface FilterPipelineEditorProps {
   pipeline: FilterPipelineConfig;
   elapsedMs: number | null;
+  loading: boolean;
+  error: string | null;
   onChange: (
     updater: (current: FilterPipelineConfig) => FilterPipelineConfig,
   ) => void;
@@ -47,18 +49,28 @@ ctx:  { asOfDay, aeroPriceUsd, stakeAero, stakeUsd, topN, lockDays,
 export function FilterPipelineEditor({
   pipeline,
   elapsedMs,
+  loading,
+  error,
   onChange,
   onResetAll,
   onSwitchPreset,
 }: FilterPipelineEditorProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [draftCode, setDraftCode] = useState<Record<string, string>>({});
+  const [appliedId, setAppliedId] = useState<string | null>(null);
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [showDocs, setShowDocs] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
+
+  const flashApplied = (id: string) => {
+    setAppliedId(id);
+    window.setTimeout(() => {
+      setAppliedId((prev) => (prev === id ? null : prev));
+    }, 1500);
+  };
 
   const toggleExpand = (id: string, currentCode: string) => {
     if (expandedId === id) {
@@ -70,23 +82,26 @@ export function FilterPipelineEditor({
   };
 
   const applyFilterCode = (id: string) => {
-    const nextCode = draftCode[id];
-    if (nextCode === undefined) return;
     onChange((cur) => ({
       ...cur,
-      filters: cur.filters.map((f) =>
-        f.id === id ? { ...f, code: nextCode } : f,
-      ),
+      filters: cur.filters.map((f) => {
+        if (f.id !== id) return f;
+        const nextCode = draftCode[id] ?? f.code;
+        return { ...f, code: nextCode, enabled: true };
+      }),
     }));
+    flashApplied(id);
   };
 
   const applyAllocatorCode = () => {
-    const nextCode = draftCode['__allocator__'];
-    if (nextCode === undefined) return;
     onChange((cur) => ({
       ...cur,
-      allocator: { ...cur.allocator, code: nextCode },
+      allocator: {
+        ...cur.allocator,
+        code: draftCode['__allocator__'] ?? cur.allocator.code,
+      },
     }));
+    flashApplied('__allocator__');
   };
 
   const resetSingleFilter = (id: string) => {
@@ -174,7 +189,9 @@ export function FilterPipelineEditor({
       {/* Engine pill & quick actions */}
       <div className="flex items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-          Local WASM{elapsedMs !== null ? ` · ${elapsedMs}ms` : ''}
+          {loading
+            ? 'Running WASM…'
+            : `Local WASM${elapsedMs !== null ? ` · ${elapsedMs}ms` : ''}`}
         </span>
         <div className="flex items-center gap-1">
           <button
@@ -230,6 +247,13 @@ export function FilterPipelineEditor({
           </button>
         </div>
       </div>
+
+      {/* Inline filter execution error banner (visible right where the user edits) */}
+      {error && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-2.5 py-2 font-mono text-[10px] leading-snug text-rose-200">
+          {error}
+        </div>
+      )}
 
       {/* Collapsible JS API Reference */}
       {showDocs && (
@@ -373,8 +397,17 @@ export function FilterPipelineEditor({
                   onClick={applyAllocatorCode}
                   className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-0.5 text-[10px] font-semibold text-slate-950 hover:bg-emerald-400"
                 >
-                  <Play className="h-2.5 w-2.5" />
-                  Run
+                  {appliedId === '__allocator__' ? (
+                    <>
+                      <Check className="h-2.5 w-2.5" />
+                      Applied
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-2.5 w-2.5" />
+                      Run
+                    </>
+                  )}
                 </button>
               </div>
             </div>
@@ -567,8 +600,17 @@ export function FilterPipelineEditor({
                             : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
                         }`}
                       >
-                        <Play className="h-2.5 w-2.5" />
-                        Run
+                        {appliedId === filter.id ? (
+                          <>
+                            <Check className="h-2.5 w-2.5" />
+                            Applied
+                          </>
+                        ) : (
+                          <>
+                            <Play className="h-2.5 w-2.5" />
+                            {filter.enabled ? 'Run' : 'Enable & Run'}
+                          </>
+                        )}
                       </button>
                     </div>
                   </div>

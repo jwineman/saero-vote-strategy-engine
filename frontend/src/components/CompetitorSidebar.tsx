@@ -180,6 +180,8 @@ export function CompetitorSidebar() {
           <FilterPipelineEditor
             pipeline={filterPipeline}
             elapsedMs={wasmElapsedMs}
+            loading={loading}
+            error={state.error}
             onChange={actions.updateFilterPipeline}
             onResetAll={actions.resetFilterPipeline}
             onSwitchPreset={actions.switchAllocatorPreset}

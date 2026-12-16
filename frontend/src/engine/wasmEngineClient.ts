@@ -215,3 +215,17 @@ class WasmEngineClient {
 }
 
 export const wasmEngineClient = new WasmEngineClient();
+
+const hot = (
+  import.meta as ImportMeta & {
+    hot?: { dispose: (cb: () => void) => void };
+  }
+).hot;
+if (hot) {
+  hot.dispose(() => {
+    // Ensure Vite HMR updates to strategyWorker.ts respawn a fresh Web Worker.
+    (wasmEngineClient as unknown as { resetWorker: (e: Error) => void }).resetWorker(
+      new Error('HMR worker reload'),
+    );
+  });
+}
