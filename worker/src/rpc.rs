@@ -161,8 +161,10 @@ impl WorkerRpcPool {
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                 }
-                                Some(it) if is_evm_revert_error(it) => {
-                                    // Execution revert (code 3 or -32000 revert message): do not retry.
+                                Some(it)
+                                    if it.get("error").is_some() && !is_retryable_rpc_error(it) =>
+                                {
+                                    // Deterministic EVM call error / revert (e.g. unimplemented selector): do not retry.
                                     out[base_id + idx] = None;
                                 }
                                 _ => next_pending.push(idx),
@@ -185,20 +187,28 @@ impl WorkerRpcPool {
     }
 }
 
-fn is_evm_revert_error(item: &Value) -> bool {
+fn is_retryable_rpc_error(item: &Value) -> bool {
     let Some(err) = item.get("error") else {
         return false;
     };
-    if err.get("code").and_then(Value::as_i64) == Some(3) {
+    if let Some(code) = err.get("code").and_then(Value::as_i64)
+        && matches!(code, 429 | -32005 | -32097 | -32098 | -32016)
+    {
         return true;
     }
     err.get("message")
         .and_then(Value::as_str)
         .is_some_and(|msg| {
             let lower = msg.to_ascii_lowercase();
-            lower.contains("revert")
-                || lower.contains("invalid opcode")
-                || lower.contains("out of gas")
+            lower.contains("rate")
+                || lower.contains("too many")
+                || lower.contains("limit")
+                || lower.contains("timeout")
+                || lower.contains("capacity")
+                || lower.contains("compute unit")
+                || lower.contains("overload")
+                || lower.contains("busy")
+                || lower.contains("temporarily")
         })
 }
 
