@@ -24,6 +24,7 @@ import {
   type FilterStageKind,
   type StrategyFilter,
 } from '../engine/filters';
+import { FilterParamSignature } from './FilterParamSignature';
 
 interface FilterPipelineEditorProps {
   pipeline: FilterPipelineConfig;
@@ -361,9 +362,7 @@ export function FilterPipelineEditor({
 
         {expandedId === '__allocator__' && (
           <div className="mt-1 flex flex-col gap-1.5 rounded-lg border border-slate-700/80 bg-slate-950 p-2">
-            <div className="font-mono text-[10px] text-slate-400">
-              function allocate(scored, ctx) {'{'}
-            </div>
+            <FilterParamSignature fnName="allocate" params={['scored', 'ctx']} />
             <textarea
               rows={5}
               spellCheck={false}
@@ -530,11 +529,14 @@ export function FilterPipelineEditor({
                     </div>
                   )}
 
-                  <div className="font-mono text-[10px] text-slate-400">
-                    {filter.kind === 'gate'
-                      ? 'function filter(pool, ctx) {'
-                      : 'function filter(pool, score, ctx) {'}
-                  </div>
+                  <FilterParamSignature
+                    fnName="filter"
+                    params={
+                      filter.kind === 'gate'
+                        ? ['pool', 'ctx']
+                        : ['pool', 'score', 'ctx']
+                    }
+                  />
                   <textarea
                     rows={Math.min(10, Math.max(4, draft.split('\n').length + 1))}
                     spellCheck={false}
