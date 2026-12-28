@@ -53,6 +53,7 @@ pub fn verify_calibration(
         start_day: None,
         end_day: None,
         liquidation: *liquidation,
+        stake_lock: crate::engine::StakeLockMode::Perpetual,
         competitors: vec![CompetitorSpec::Observed {
             id: "calibration_target".to_string(),
             label: "Calibration Target".to_string(),
