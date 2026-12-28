@@ -27,12 +27,29 @@ pub enum PoolKind {
     StableV2,
 }
 
+/// Components of a pool's zero-leak **Exchange Revenue** (`app.aero.xyz/docs`)
+/// streaming pro-rata to allocated `sAERO` voters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RewardSource {
+    /// Swap fees from AERO-earning LPs (including Slipstream V3 dynamic fees).
+    /// When indexed from `VotingRewardsManager.feeRewardPerVotingPower()`, this
+    /// also includes any MEV tax routed through the contract's fee accumulator.
     TradingFee,
+    /// Continuous Liquidity Payments (bribe incentives) paid directly to voters.
     BribeIncentive,
+    /// Slipstream V3 MEV capture / priority-fee tax, when broken out separately
+    /// from `TradingFee`.
     Mev,
+}
+
+impl RewardSource {
+    /// Returns `true` for volatility-driven pool fee flow (`TradingFee` and `Mev`),
+    /// as distinct from scheduled `BribeIncentive` Liquidity Payments.
+    #[must_use]
+    pub const fn is_fee_stream(self) -> bool {
+        matches!(self, Self::TradingFee | Self::Mev)
+    }
 }
 
 /// Raw per-token reward emitted by a pool on a finalized day.
