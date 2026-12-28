@@ -674,6 +674,9 @@ pub async fn sync_v3_market_day(
             kind: g.kind,
             fee_tier: g.fee_tier,
             tvl_usd,
+            // Fraction of LP liquidity staked in AERO-earning mode (`app.aero.xyz/docs`);
+            // on-chain `stakedLiquidity` / gauge-share read not yet wired.
+            aero_earning_share: None,
             total_votes_aero,
             // Dynamic LP AERO emission cap (`app.aero.xyz/docs`) — on-chain cap read not yet wired.
             gauge_cap_votes: None,

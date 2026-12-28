@@ -606,6 +606,7 @@ mod tests {
                     fee_tier: Bps::new(5).unwrap(),
                     tvl_usd: 20_000_000.0,
                     total_votes_aero: 1_000_000.0,
+                    aero_earning_share: None,
                     gauge_cap_votes: None,
                     rewards: vec![TokenReward {
                         token: usdc.clone(),
