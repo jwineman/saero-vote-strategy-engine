@@ -96,6 +96,8 @@ pub struct WasmBacktestRequest {
     pub lock_days: usize,
     #[serde(default)]
     pub probe_mode: bool,
+    #[serde(default)]
+    pub hold_if_unchanged: bool,
     #[serde(default = "default_true")]
     pub include_forty_acres: bool,
     #[serde(default = "default_true")]
@@ -421,6 +423,7 @@ where
         protocol_fee: req.protocol_fee,
         liquidation: req.liquidation,
         stake_lock: req.stake_lock,
+        hold_if_unchanged: req.hold_if_unchanged,
     };
     let sim_res =
         evaluate_strategy(&history.market_days, &strategy, &sim_cfg).map_err(|e| e.to_string())?;
@@ -849,6 +852,7 @@ mod tests {
                 cooldown_hours: aero_autovoter_core::policy::DEFAULT_COOLDOWN_HOURS,
                 compounding: CompoundingMode::PayoutUsdc,
                 protocol_fee: Bps::ZERO,
+                hold_if_unchanged: false,
             }],
         };
         let native_res = run_backtest(&market_days, &BTreeMap::new(), &native_req).unwrap();
@@ -868,6 +872,7 @@ mod tests {
             top_n: 3,
             lock_days: aero_autovoter_core::policy::DEFAULT_LOCK_DAYS,
             probe_mode: false,
+            hold_if_unchanged: false,
             include_forty_acres: false,
             include_autopilot: false,
         };

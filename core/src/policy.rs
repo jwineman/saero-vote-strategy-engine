@@ -141,6 +141,26 @@ pub const fn default_waterfill_strategy() -> StrategySpec {
     }
 }
 
+/// Decision returned by a [`VotingStrategy`] when an existing tranche's
+/// **Allocation Cooldown** (`~47h`) has lifted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoteDecision {
+    /// Modify allocations to the given pool weights (restarts the Allocation Cooldown).
+    Rotate(BTreeMap<PoolId, f64>),
+    /// Keep existing allocations untouched so they continue earning while staying unlocked.
+    Hold,
+}
+
+/// Returns `true` when two normalized allocation maps cover the same pools within `tol`.
+#[must_use]
+pub fn weights_match(a: &BTreeMap<PoolId, f64>, b: &BTreeMap<PoolId, f64>, tol: f64) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .all(|(pid, &wa)| b.get(pid).is_some_and(|&wb| (wa - wb).abs() <= tol))
+}
+
 /// Pluggable voting strategy interface (`vote(history, stake_aero, liquidation) -> weights`).
 ///
 /// Implementations receive strictly finalized market days *prior* to the evaluation day
@@ -154,6 +174,24 @@ pub trait VotingStrategy {
         stake_aero: f64,
         liquidation: &LiquidationModel,
     ) -> BTreeMap<PoolId, f64>;
+
+    /// Called when an existing non-empty tranche is unlocked (`Allocation Cooldown` lifted).
+    /// Returning [`VoteDecision::Hold`] keeps `current_weights` earning fees without
+    /// restarting the cooldown; returning [`VoteDecision::Rotate`] applies new weights.
+    fn decide(
+        &self,
+        history: &[FinalizedMarketDay],
+        stake_aero: f64,
+        liquidation: &LiquidationModel,
+        _current_weights: &BTreeMap<PoolId, f64>,
+    ) -> VoteDecision {
+        let target = normalize_weights(self.vote(history, stake_aero, liquidation));
+        if target.is_empty() {
+            VoteDecision::Hold
+        } else {
+            VoteDecision::Rotate(target)
+        }
+    }
 }
 
 impl VotingStrategy for StrategySpec {

@@ -2,7 +2,7 @@ use crate::liquidation::{
     LiquidationModel, deepest_token_tvl_map, liquidate_reward_to_usdc, liquidate_to_usdc,
 };
 use crate::market::{FinalizedMarketDay, PoolDayFacts, PoolKind};
-use crate::policy::{StrategySpec, VotingStrategy, normalize_weights};
+use crate::policy::{StrategySpec, VoteDecision, VotingStrategy, normalize_weights, weights_match};
 use crate::types::{Bps, PoolId, UtcDay};
 use crate::voter::{FinalizedVoterDay, ObservedVoterId};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,10 @@ pub enum CompetitorSpec {
         cooldown_hours: u32,
         compounding: CompoundingMode,
         protocol_fee: Bps,
+        /// When `true`, an unlocked tranche skips restarting the Allocation Cooldown
+        /// if the target weights match its existing allocation (within `1e-6`).
+        #[serde(default)]
+        hold_if_unchanged: bool,
     },
     Observed {
         id: String,
@@ -138,6 +142,10 @@ pub struct CompetitorMetrics {
     #[serde(default)]
     pub fee_match_ratio_pct: f64,
     pub days_evaluated: usize,
+    #[serde(default)]
+    pub rotations: usize,
+    #[serde(default)]
+    pub holds: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -283,6 +291,84 @@ pub struct SimulatedConfig {
     pub liquidation: LiquidationModel,
     /// Stake lock decay mode; defaults to `Perpetual` (`1:1` non-decaying Allocation Power).
     pub stake_lock: StakeLockMode,
+    /// When `true`, an unlocked tranche skips restarting the Allocation Cooldown
+    /// if the target weights match its existing allocation (within `1e-6`).
+    pub hold_if_unchanged: bool,
+}
+
+const WEIGHT_MATCH_TOL: f64 = 1e-6;
+
+/// Applies unlocked tranche rotation/hold decisions without restarting the Allocation
+/// Cooldown when a strategy holds or returns unchanged weights (`hold_if_unchanged`).
+/// Returns `(rotations_applied, holds_taken)`.
+#[allow(clippy::too_many_arguments)]
+fn update_tranches(
+    tranche_weights: &mut [BTreeMap<PoolId, f64>],
+    tranche_last_rebalance: &mut [i64],
+    prior_days: &[FinalizedMarketDay],
+    strategy: &dyn VotingStrategy,
+    alloc_power: f64,
+    liquidation: &LiquidationModel,
+    cur_ts: i64,
+    cooldown_secs: i64,
+    idx: usize,
+    hold_if_unchanged: bool,
+) -> (usize, usize) {
+    if alloc_power <= 0.0 {
+        return (0, 0);
+    }
+    let mut rotations = 0usize;
+    let mut holds = 0usize;
+    for t in 0..tranche_weights.len() {
+        let is_empty = tranche_weights[t].is_empty();
+        let is_unlocked = cur_ts - tranche_last_rebalance[t] >= cooldown_secs;
+        if !is_empty && !is_unlocked {
+            continue;
+        }
+        if is_empty {
+            let target = normalize_weights(strategy.vote(prior_days, alloc_power, liquidation));
+            if !target.is_empty() {
+                tranche_weights[t] = target;
+                if idx > 1 || t == 0 {
+                    tranche_last_rebalance[t] = cur_ts;
+                }
+                rotations += 1;
+            }
+            continue;
+        }
+        match strategy.decide(prior_days, alloc_power, liquidation, &tranche_weights[t]) {
+            VoteDecision::Hold => {
+                holds += 1;
+            }
+            VoteDecision::Rotate(raw_target) => {
+                let target = normalize_weights(raw_target);
+                if target.is_empty()
+                    || (hold_if_unchanged
+                        && weights_match(&tranche_weights[t], &target, WEIGHT_MATCH_TOL))
+                {
+                    holds += 1;
+                } else {
+                    tranche_weights[t] = target;
+                    if idx > 1 || t == 0 {
+                        tranche_last_rebalance[t] = cur_ts;
+                    }
+                    rotations += 1;
+                }
+            }
+        }
+    }
+    (rotations, holds)
+}
+
+fn combine_tranche_weights(tranche_weights: &[BTreeMap<PoolId, f64>]) -> BTreeMap<PoolId, f64> {
+    let tranche_count = tranche_weights.len();
+    let mut combined: BTreeMap<PoolId, f64> = BTreeMap::new();
+    for tw in tranche_weights {
+        for (pid, &w) in tw {
+            *combined.entry(pid.clone()).or_insert(0.0) += w / (tranche_count as f64);
+        }
+    }
+    combined
 }
 
 /// Evaluates any custom [`VotingStrategy`] implementation against immutable `FinalizedMarketDay`
@@ -327,6 +413,8 @@ fn evaluate_simulated_window(
 
     let mut prior_days: Vec<FinalizedMarketDay> = Vec::with_capacity(window.len());
     prior_days.push(window[0].clone());
+    let mut rotations = 0usize;
+    let mut holds = 0usize;
 
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
@@ -335,32 +423,22 @@ fn evaluate_simulated_window(
         let alloc_power = config
             .stake_lock
             .allocation_power(aero_balance, elapsed_days);
-        let needs_rotation = (0..tranche_count).any(|t| {
-            tranche_weights[t].is_empty() || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs)
-        });
-        if needs_rotation && alloc_power > 0.0 {
-            let target =
-                normalize_weights(strategy.vote(&prior_days, alloc_power, &config.liquidation));
-            if !target.is_empty() {
-                for t in 0..tranche_count {
-                    let can_rotate = tranche_weights[t].is_empty()
-                        || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs);
-                    if can_rotate {
-                        tranche_weights[t] = target.clone();
-                        if idx > 1 || t == 0 {
-                            tranche_last_rebalance[t] = cur_ts;
-                        }
-                    }
-                }
-            }
-        }
+        let (r, h) = update_tranches(
+            &mut tranche_weights,
+            &mut tranche_last_rebalance,
+            &prior_days,
+            strategy,
+            alloc_power,
+            &config.liquidation,
+            cur_ts,
+            cooldown_secs,
+            idx,
+            config.hold_if_unchanged,
+        );
+        rotations += r;
+        holds += h;
 
-        let mut allocations: BTreeMap<PoolId, f64> = BTreeMap::new();
-        for tw in &tranche_weights {
-            for (pid, &w) in tw {
-                *allocations.entry(pid.clone()).or_insert(0.0) += w / (tranche_count as f64);
-            }
-        }
+        let allocations = combine_tranche_weights(&tranche_weights);
 
         let day_revenue_usd = settle_day(
             current,
@@ -408,7 +486,7 @@ fn evaluate_simulated_window(
         prior_days.push(current.clone());
     }
 
-    let metrics = compute_metrics(&series, aero_balance);
+    let metrics = compute_metrics(&series, aero_balance, rotations, holds);
     CompetitorResult {
         id: config.id.clone(),
         label: config.label.clone(),
@@ -486,6 +564,8 @@ fn evaluate_competitor(
     // Owned history slice for policy scoring (built incrementally, strictly < idx).
     let mut prior_days: Vec<FinalizedMarketDay> = Vec::with_capacity(window.len());
     prior_days.push(window[0].clone());
+    let mut rotations = 0usize;
+    let mut holds = 0usize;
 
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
@@ -500,31 +580,30 @@ fn evaluate_competitor(
                 policy,
                 compounding,
                 protocol_fee,
+                hold_if_unchanged,
                 ..
             } => {
-                let target = if alloc_power > 0.0 {
-                    normalize_weights(policy.vote(&prior_days, alloc_power, &request.liquidation))
-                } else {
-                    BTreeMap::new()
-                };
-                let cur_ts = current.interval_end_ts();
-                for t in 0..tranche_count {
-                    let can_rotate = tranche_weights[t].is_empty()
-                        || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs);
-                    if can_rotate && !target.is_empty() {
-                        tranche_weights[t] = target.clone();
-                        if idx > 1 || t == 0 {
-                            tranche_last_rebalance[t] = cur_ts;
-                        }
-                    }
-                }
-                let mut combined: BTreeMap<PoolId, f64> = BTreeMap::new();
-                for tw in &tranche_weights {
-                    for (pid, &w) in tw {
-                        *combined.entry(pid.clone()).or_insert(0.0) += w / (tranche_count as f64);
-                    }
-                }
-                (combined, true, None, *compounding, *protocol_fee)
+                let (r, h) = update_tranches(
+                    &mut tranche_weights,
+                    &mut tranche_last_rebalance,
+                    &prior_days,
+                    policy,
+                    alloc_power,
+                    &request.liquidation,
+                    cur_ts,
+                    cooldown_secs,
+                    idx,
+                    *hold_if_unchanged,
+                );
+                rotations += r;
+                holds += h;
+                (
+                    combine_tranche_weights(&tranche_weights),
+                    true,
+                    None,
+                    *compounding,
+                    *protocol_fee,
+                )
             }
             CompetitorSpec::Observed {
                 voter,
@@ -604,7 +683,7 @@ fn evaluate_competitor(
         prior_days.push(current.clone());
     }
 
-    let metrics = compute_metrics(&series, aero_balance);
+    let metrics = compute_metrics(&series, aero_balance, rotations, holds);
     CompetitorResult {
         id: spec.id().to_string(),
         label: spec.label().to_string(),
@@ -613,7 +692,12 @@ fn evaluate_competitor(
     }
 }
 
-fn compute_metrics(series: &[DayResult], final_aero_balance: f64) -> CompetitorMetrics {
+fn compute_metrics(
+    series: &[DayResult],
+    final_aero_balance: f64,
+    rotations: usize,
+    holds: usize,
+) -> CompetitorMetrics {
     if series.is_empty() {
         return CompetitorMetrics {
             realized_apr_pct: 0.0,
@@ -622,6 +706,8 @@ fn compute_metrics(series: &[DayResult], final_aero_balance: f64) -> CompetitorM
             apr_volatility_pct: 0.0,
             fee_match_ratio_pct: 0.0,
             days_evaluated: 0,
+            rotations,
+            holds,
         };
     }
 
@@ -652,6 +738,8 @@ fn compute_metrics(series: &[DayResult], final_aero_balance: f64) -> CompetitorM
         apr_volatility_pct: variance.sqrt(),
         fee_match_ratio_pct,
         days_evaluated: series.len(),
+        rotations,
+        holds,
     }
 }
 
@@ -782,6 +870,7 @@ mod tests {
                     cooldown_hours: 24,
                     compounding: CompoundingMode::PayoutUsdc,
                     protocol_fee: Bps::ZERO,
+                    hold_if_unchanged: false,
                 },
                 CompetitorSpec::Observed {
                     id: "obs".to_string(),
@@ -829,6 +918,7 @@ mod tests {
                 cooldown_hours: 24,
                 compounding: CompoundingMode::PayoutUsdc,
                 protocol_fee: Bps::ZERO,
+                hold_if_unchanged: false,
             }],
         };
 
@@ -988,6 +1078,7 @@ mod tests {
             protocol_fee: Bps::ZERO,
             liquidation: LiquidationModel::default(),
             stake_lock: StakeLockMode::Perpetual,
+            hold_if_unchanged: false,
         };
 
         let struct_res = evaluate_strategy(&days, &AlwaysFirstPool, &cfg).unwrap();
@@ -1033,6 +1124,7 @@ mod tests {
             protocol_fee: Bps::ZERO,
             liquidation: LiquidationModel::gross(),
             stake_lock: StakeLockMode::Perpetual,
+            hold_if_unchanged: false,
         };
 
         let strat = StrategySpec::DefaultStrategy {
@@ -1189,6 +1281,138 @@ mod tests {
         assert!((m_uni.total_revenue_usd - m_mix.total_revenue_usd).abs() < 1e-6);
         assert!((m_uni.realized_apr_pct - m_mix.realized_apr_pct).abs() < 1e-6);
         assert!(m_mix.apr_volatility_pct < 1e-6);
+    }
+
+    #[test]
+    fn unlocked_hold_keeps_earning_without_restarting_cooldown() {
+        let days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50), // day 0 (prior to idx 1)
+            make_day("2026-11-02", 5_000.0, 100.0, 0.50), // idx 1 (t=0h): initial -> p0, locks
+            make_day("2026-11-03", 5_000.0, 100.0, 0.50), // idx 2 (t=24h): locked -> p0
+            make_day("2026-11-04", 5_000.0, 100.0, 0.50), // idx 3 (t=48h): unlocked -> Hold (stays unlocked!)
+            make_day("2026-11-05", 100.0, 5_000.0, 0.50), // idx 4 (t=72h): still unlocked -> Rotate to p1!
+        ];
+        let p0 = days[0].pools[0].pool_id.clone();
+        let p1 = days[0].pools[1].pool_id.clone();
+
+        struct HoldOnceThenRotate {
+            p0: PoolId,
+            p1: PoolId,
+        }
+        impl VotingStrategy for HoldOnceThenRotate {
+            fn vote(
+                &self,
+                _history: &[FinalizedMarketDay],
+                _stake_aero: f64,
+                _liquidation: &LiquidationModel,
+            ) -> BTreeMap<PoolId, f64> {
+                BTreeMap::from([(self.p0.clone(), 1.0)])
+            }
+            fn decide(
+                &self,
+                history: &[FinalizedMarketDay],
+                _stake_aero: f64,
+                _liquidation: &LiquidationModel,
+                _current_weights: &BTreeMap<PoolId, f64>,
+            ) -> VoteDecision {
+                if history.len() == 3 {
+                    VoteDecision::Hold
+                } else {
+                    VoteDecision::Rotate(BTreeMap::from([(self.p1.clone(), 1.0)]))
+                }
+            }
+        }
+
+        let cfg = SimulatedConfig {
+            id: "hold_hook".to_string(),
+            label: "Hold Hook".to_string(),
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            tranches: NonZeroUsize::new(1).unwrap(),
+            cooldown_hours: crate::policy::DEFAULT_COOLDOWN_HOURS,
+            compounding: CompoundingMode::PayoutUsdc,
+            protocol_fee: Bps::ZERO,
+            liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
+            hold_if_unchanged: false,
+        };
+
+        let strat = HoldOnceThenRotate {
+            p0: p0.clone(),
+            p1: p1.clone(),
+        };
+        let res = evaluate_strategy(&days, &strat, &cfg).unwrap();
+        assert_eq!(res.series.len(), 4);
+        assert!(res.series[0].allocations.contains_key(&p0));
+        assert!(res.series[1].allocations.contains_key(&p0));
+        assert!(res.series[2].allocations.contains_key(&p0));
+        assert!(res.series[2].day_revenue_usd > 0.0);
+        assert!(
+            res.series[3].allocations.contains_key(&p1),
+            "after VoteDecision::Hold at +48h, stake must remain unlocked and rotate immediately at +72h"
+        );
+        assert_eq!(res.metrics.holds, 1);
+        assert_eq!(res.metrics.rotations, 2);
+    }
+
+    #[test]
+    fn hold_if_unchanged_skips_cooldown_when_weights_match() {
+        let days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50), // prior idx 0: p0
+            make_day("2026-11-02", 5_000.0, 100.0, 0.50), // idx 1 (t=0h): picks p0, locks
+            make_day("2026-11-03", 5_000.0, 100.0, 0.50), // idx 2 (t=24h): locked, p0
+            make_day("2026-11-04", 100.0, 5_000.0, 0.50), // idx 3 (t=48h): unlocked, prior still p0!
+            make_day("2026-11-05", 100.0, 5_000.0, 0.50), // idx 4 (t=72h): prior is now p1!
+        ];
+        let p0 = days[0].pools[0].pool_id.clone();
+        let p1 = days[0].pools[1].pool_id.clone();
+        let policy = StrategySpec::DefaultStrategy {
+            top_n: 1,
+            lookback_days: 1,
+            apr_cap_pct: 0.0,
+            vol_penalty: 0.0,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: crate::policy::DEFAULT_LOCK_DAYS,
+            min_tvl_usd: 0.0,
+            min_votes_aero: 0.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
+        };
+        let mk_req = |hold_if_unchanged: bool| BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
+            competitors: vec![CompetitorSpec::Simulated {
+                id: "sim".to_string(),
+                label: "Sim".to_string(),
+                policy: policy.clone(),
+                tranches: NonZeroUsize::new(1).unwrap(),
+                cooldown_hours: crate::policy::DEFAULT_COOLDOWN_HOURS,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+                hold_if_unchanged,
+            }],
+        };
+
+        let forced = run_backtest(&days, &BTreeMap::new(), &mk_req(false)).unwrap();
+        let smart = run_backtest(&days, &BTreeMap::new(), &mk_req(true)).unwrap();
+        assert!(
+            forced.competitors[0].series[3]
+                .allocations
+                .contains_key(&p0),
+            "without hold_if_unchanged, re-voting p0 at +48h restarted the 47h cooldown"
+        );
+        assert!(
+            smart.competitors[0].series[3].allocations.contains_key(&p1),
+            "with hold_if_unchanged, unchanged p0 at +48h stayed unlocked and flipped to p1 at +72h"
+        );
+        assert_eq!(smart.competitors[0].metrics.holds, 1);
+        assert_eq!(smart.competitors[0].metrics.rotations, 2);
     }
 
     #[test]
