@@ -1,9 +1,29 @@
 use crate::market::{FinalizedMarketDay, ProtocolEra};
-use crate::types::UtcDay;
+use crate::types::{PoolId, UtcDay};
 use crate::voter::{FinalizedVoterDay, ObservedVoterId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// Canonical corpus health summary shared identically by Axum, Cloudflare Worker, and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub market_days: usize,
+    pub voter_days: usize,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub observed_voters: Vec<ObservedVoterId>,
+}
+
+/// Canonical latest-day pool catalog row shared identically by Axum, Cloudflare Worker, and CLI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolCatalogItem {
+    pub pool_id: PoolId,
+    pub symbol: String,
+    pub tvl_usd: f64,
+    pub total_votes_aero: f64,
+}
 
 /// Compacted immutable history bundle for 1-read backtest loading (local FS or R2/KV).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +45,43 @@ impl CompactedHistory {
             list.sort_by_key(|v| v.day);
         }
         grouped
+    }
+
+    /// Computes corpus health metadata purely from finalized snapshots.
+    #[must_use]
+    pub fn health_summary(&self) -> HealthResponse {
+        let voter_map = self.voter_days_by_id();
+        HealthResponse {
+            status: "ok".to_string(),
+            market_days: self.market_days.len(),
+            voter_days: self.voter_days.len(),
+            start_date: self.market_days.first().map(|d| d.day.to_iso()),
+            end_date: self.market_days.last().map(|d| d.day.to_iso()),
+            observed_voters: voter_map.keys().cloned().collect(),
+        }
+    }
+
+    /// Builds the latest finalized pool catalog sorted descending by `total_votes_aero`.
+    #[must_use]
+    pub fn pool_catalog(&self) -> Vec<PoolCatalogItem> {
+        let mut items: Vec<PoolCatalogItem> = self
+            .market_days
+            .last()
+            .map(|latest| {
+                latest
+                    .pools
+                    .iter()
+                    .map(|p| PoolCatalogItem {
+                        pool_id: p.pool_id.clone(),
+                        symbol: p.symbol.clone(),
+                        tvl_usd: p.tvl_usd,
+                        total_votes_aero: p.total_votes_aero,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|a, b| b.total_votes_aero.total_cmp(&a.total_votes_aero));
+        items
     }
 }
 
