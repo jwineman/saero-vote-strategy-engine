@@ -830,9 +830,7 @@ mod tests {
             let mut scored: Vec<(PoolId, f64)> = ctx
                 .pools
                 .iter()
-                .filter(|p| {
-                    !p.is_capped && p.tvl_usd >= 50_000.0 && p.total_votes_aero >= 200_000.0
-                })
+                .filter(|p| p.tvl_usd >= 50_000.0 && p.total_votes_aero >= 200_000.0)
                 .filter_map(|p| {
                     let capped7: Vec<f64> = p.aprs_7d.iter().map(|a| a.min(40.0)).collect();
                     if capped7.is_empty() {

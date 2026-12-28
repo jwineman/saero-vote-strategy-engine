@@ -35,7 +35,7 @@ const PARAM_DOCS: Record<SignatureParamKey, ParamDocSpec> = {
       { name: 'feeTierBps', type: 'number', desc: 'Swap fee tier in basis points (5 = 0.05%)' },
       { name: 'tvlUsd', type: 'number', desc: 'Archive reserve TVL (USD) at UTC day close' },
       { name: 'totalVotesAero', type: 'number', desc: 'Total sAERO votes on the gauge' },
-      { name: 'isCapped', type: 'boolean', desc: 'true when gauge reached its vote cap' },
+      { name: 'isCapped', type: 'boolean', desc: 'true when gauge reached its LP AERO emission cap (voters still earn Exchange Revenue)' },
       { name: 'isTokenizedStock', type: 'boolean', desc: 'true for *c tokenized US-equity pairs' },
       { name: 'feeUsd', type: 'number', desc: 'Finalized 24h trading + MEV fees (USD)' },
       { name: 'bribeUsd', type: 'number', desc: 'Finalized 24h prorated bribe incentives (USD)' },

@@ -54,14 +54,14 @@ export const DEFAULT_FILTERS: StrategyFilter[] = [
     id: 'liquidity_floor',
     name: 'Liquidity & Depth Floor',
     description:
-      'Requires >=$50k TVL, >=200k votes, and an uncapped gauge to block microcap bribe traps.',
+      'Requires >=$50k TVL and >=200k votes to block microcap bribe traps. Optionally excludes LP-emission-capped gauges.',
     kind: 'gate',
     enabled: true,
     builtIn: true,
     code: `// Config — tweak these numbers to test different combos
 const minTvlUsd = 50_000; // Minimum pool TVL in USD ($50k)
 const minVotesAero = 200_000; // Minimum total sAERO votes on the gauge (200k)
-const requireUncappedGauge = true; // Block gauges that hit their voting cap
+const requireUncappedGauge = false; // Optional: exclude gauges at their LP AERO emission cap (voters still earn Exchange Revenue)
 
 if (requireUncappedGauge && pool.isCapped) return false;
 return pool.tvlUsd >= minTvlUsd && pool.totalVotesAero >= minVotesAero;`,
