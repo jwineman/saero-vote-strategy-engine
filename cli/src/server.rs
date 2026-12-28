@@ -550,6 +550,8 @@ mod tests {
                 schema_version: SCHEMA_VERSION,
                 day,
                 era: ProtocolEra::V3,
+                start_block: None,
+                start_timestamp: None,
                 block_number: 70_000_000,
                 block_timestamp: day.end_ts() - 30,
                 duration_hours: 24.0,
@@ -573,7 +575,6 @@ mod tests {
                         spot_price_usd: 1.0,
                         source: RewardSource::TradingFee,
                     }],
-                    substep_fees_usd: Vec::new(),
                 }],
                 token_quote_curves: BTreeMap::new(),
             };

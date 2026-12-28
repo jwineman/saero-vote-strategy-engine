@@ -1,4 +1,4 @@
-use crate::types::{Bps, GaugeId, PoolId, TokenId, UtcDay};
+use crate::types::{Bps, DAY_SECS, GaugeId, PoolId, TokenId, UtcDay};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -92,9 +92,6 @@ pub struct PoolDayFacts {
     /// (`app.aero.xyz/docs`). Does NOT block sAERO allocations or Exchange Revenue.
     pub gauge_cap_votes: Option<f64>,
     pub rewards: Vec<TokenReward>,
-    /// Optional 3-hour fee integration substeps (USD) captured during sync for intraday mining.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub substep_fees_usd: Vec<f64>,
 }
 
 impl PoolDayFacts {
@@ -120,13 +117,18 @@ impl PoolDayFacts {
     }
 }
 
-/// Immutable, finalized on-chain market snapshot for one complete UTC day.
-/// Never contains in-progress partial days or derived APRs.
+/// Immutable, finalized on-chain market snapshot for one block-bounded interval
+/// (`24h` when calm, or finer e.g. `3h` adaptive intervals during volatility bursts).
+/// Never contains in-progress partial intervals or derived APRs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FinalizedMarketDay {
     pub schema_version: u16,
     pub day: UtcDay,
     pub era: ProtocolEra,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_block: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timestamp: Option<i64>,
     pub block_number: u64,
     pub block_timestamp: i64,
     pub duration_hours: f64,
@@ -136,6 +138,66 @@ pub struct FinalizedMarketDay {
     /// captured at `block_number` via Aerodrome `Metaquoter`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub token_quote_curves: BTreeMap<TokenId, Vec<QuotePoint>>,
+}
+
+/// Alias signaling that `FinalizedMarketDay` serves as a generic block-bounded
+/// interval (`24h` calm days or finer intraday slices) across the backtest engine.
+pub type MarketInterval = FinalizedMarketDay;
+
+impl FinalizedMarketDay {
+    /// End Unix timestamp of this interval (the archive settlement block timestamp).
+    #[must_use]
+    pub const fn interval_end_ts(&self) -> i64 {
+        self.block_timestamp
+    }
+
+    /// Start Unix timestamp of this interval (falls back to `block_timestamp - duration_hours`
+    /// for legacy daily snapshots written before `start_timestamp` was recorded).
+    #[must_use]
+    pub fn interval_start_ts(&self) -> i64 {
+        self.start_timestamp.unwrap_or_else(|| {
+            self.block_timestamp - (self.duration_hours.max(1.0) * 3_600.0) as i64
+        })
+    }
+}
+
+/// Tolerance absorbing minor Base block-timestamp jitter around exact 24h UTC boundaries.
+const BOUNDARY_TOLERANCE_SECS: i64 = 300;
+
+/// Returns the trailing contiguous slice covering up to `window_days` elapsed UTC days
+/// ending at `history.last().block_timestamp` (matches `history[len - N..]` on a 24h grid,
+/// and handles mixed `24h` + `3h` adaptive intervals identically).
+#[must_use]
+pub fn trailing_window_days(
+    history: &[FinalizedMarketDay],
+    window_days: usize,
+) -> &[FinalizedMarketDay] {
+    let Some(latest) = history.last() else {
+        return &[];
+    };
+    let span_secs = (window_days.max(1).saturating_sub(1) as i64) * DAY_SECS;
+    let cutoff = latest.block_timestamp - span_secs - BOUNDARY_TOLERANCE_SECS;
+    let start = history
+        .iter()
+        .position(|d| d.block_timestamp >= cutoff)
+        .unwrap_or(history.len() - 1);
+    &history[start..]
+}
+
+/// Returns the latest finalized snapshot whose `block_timestamp` is at or before
+/// `latest.block_timestamp - days_ago * 86_400` (matches `history[len - 1 - days_ago]`
+/// on a uniform 24h grid, and handles arbitrary `3h` / adaptive intervals).
+#[must_use]
+pub fn snapshot_days_ago(
+    history: &[FinalizedMarketDay],
+    days_ago: usize,
+) -> Option<&FinalizedMarketDay> {
+    let latest = history.last()?;
+    let target_ts = latest.block_timestamp - (days_ago as i64) * DAY_SECS + BOUNDARY_TOLERANCE_SECS;
+    history
+        .iter()
+        .rev()
+        .find(|d| d.block_timestamp <= target_ts)
 }
 
 /// Separate type for in-progress "today" — cannot be passed into `run_backtest`.
@@ -166,7 +228,6 @@ mod tests {
             total_votes_aero: 500_000.0,
             gauge_cap_votes: None,
             rewards: Vec::new(),
-            substep_fees_usd: Vec::new(),
         };
         assert_eq!(pool.aero_earning_tvl_usd(), None);
 
@@ -178,5 +239,40 @@ mod tests {
 
         pool.aero_earning_share = Some(f64::NAN);
         assert_eq!(pool.aero_earning_tvl_usd(), None);
+    }
+
+    #[test]
+    fn trailing_window_and_snapshot_days_ago_work_with_mixed_intervals() {
+        let mk = |iso: &str, hour_end: i64, dur_h: f64| FinalizedMarketDay {
+            schema_version: SCHEMA_VERSION,
+            day: UtcDay::parse_iso(iso).unwrap(),
+            era: ProtocolEra::V3,
+            start_block: None,
+            start_timestamp: None,
+            block_number: 1,
+            block_timestamp: UtcDay::parse_iso(iso).unwrap().start_ts() + hour_end * 3_600,
+            duration_hours: dur_h,
+            aero_price_usd: 0.5,
+            pools: Vec::new(),
+            token_quote_curves: BTreeMap::new(),
+        };
+        let mut hist = vec![
+            mk("2026-11-01", 24, 24.0),
+            mk("2026-11-02", 24, 24.0),
+            mk("2026-11-03", 24, 24.0),
+            mk("2026-11-04", 24, 24.0),
+            mk("2026-11-05", 24, 24.0),
+        ];
+        // Split 2026-11-06 into 8 × 3h intervals.
+        for k in 1..=8 {
+            hist.push(mk("2026-11-06", k * 3, 3.0));
+        }
+
+        let d3 = snapshot_days_ago(&hist, 3).unwrap();
+        assert_eq!(d3.day.to_iso(), "2026-11-03");
+
+        let w3 = trailing_window_days(&hist, 3);
+        assert_eq!(w3.first().unwrap().day.to_iso(), "2026-11-04");
+        assert_eq!(w3.len(), 10); // Nov 4 (24h) + Nov 5 (24h) + 8 × 3h on Nov 6
     }
 }

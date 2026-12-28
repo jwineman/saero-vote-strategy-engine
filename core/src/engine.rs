@@ -107,10 +107,16 @@ pub struct BacktestRequest {
     pub competitors: Vec<CompetitorSpec>,
 }
 
+fn default_duration_hours() -> f64 {
+    24.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayResult {
     pub day: UtcDay,
     pub iso_date: String,
+    #[serde(default = "default_duration_hours")]
+    pub duration_hours: f64,
     pub aero_balance: f64,
     pub usdc_claimed_cumulative: f64,
     pub day_revenue_usd: f64,
@@ -278,11 +284,12 @@ fn evaluate_simulated_window(
 
     let tranche_count = config.tranches.get();
     let cooldown_secs = i64::from(config.cooldown_hours) * 3_600;
-    let first_day = window[1].day;
-    let first_ts = first_day.start_ts();
+    let first_end_ts = window[1].interval_end_ts();
     let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
     let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
-        .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
+        .map(|t| {
+            first_end_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64)
+        })
         .collect();
 
     let mut prior_days: Vec<FinalizedMarketDay> = Vec::with_capacity(window.len());
@@ -290,8 +297,8 @@ fn evaluate_simulated_window(
 
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
-        let cur_ts = current.day.start_ts();
-        let elapsed_days = (current.day.days_since_epoch() - first_day.days_since_epoch()) as f64;
+        let cur_ts = current.interval_end_ts();
+        let elapsed_days = (cur_ts - first_end_ts) as f64 / 86_400.0;
         let alloc_power = config
             .stake_lock
             .allocation_power(aero_balance, elapsed_days);
@@ -355,6 +362,7 @@ fn evaluate_simulated_window(
         series.push(DayResult {
             day: current.day,
             iso_date: current.day.to_iso(),
+            duration_hours: current.duration_hours.max(1e-6),
             aero_balance,
             usdc_claimed_cumulative: usdc_claimed,
             day_revenue_usd,
@@ -432,11 +440,12 @@ fn evaluate_competitor(
         } => (tranches.get(), i64::from(*cooldown_hours) * 3_600),
         CompetitorSpec::Observed { .. } => (1, 0),
     };
-    let first_day = window[1].day;
-    let first_ts = first_day.start_ts();
+    let first_end_ts = window[1].interval_end_ts();
     let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
     let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
-        .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
+        .map(|t| {
+            first_end_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64)
+        })
         .collect();
 
     // Owned history slice for policy scoring (built incrementally, strictly < idx).
@@ -445,7 +454,8 @@ fn evaluate_competitor(
 
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
-        let elapsed_days = (current.day.days_since_epoch() - first_day.days_since_epoch()) as f64;
+        let cur_ts = current.interval_end_ts();
+        let elapsed_days = (cur_ts - first_end_ts) as f64 / 86_400.0;
         let alloc_power = request
             .stake_lock
             .allocation_power(aero_balance, elapsed_days);
@@ -462,7 +472,7 @@ fn evaluate_competitor(
                 } else {
                     BTreeMap::new()
                 };
-                let cur_ts = current.day.start_ts();
+                let cur_ts = current.interval_end_ts();
                 for t in 0..tranche_count {
                     let can_rotate = tranche_weights[t].is_empty()
                         || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs);
@@ -546,6 +556,7 @@ fn evaluate_competitor(
         series.push(DayResult {
             day: current.day,
             iso_date: current.day.to_iso(),
+            duration_hours: current.duration_hours.max(1e-6),
             aero_balance,
             usdc_claimed_cumulative: usdc_claimed,
             day_revenue_usd,
@@ -576,14 +587,20 @@ fn compute_metrics(series: &[DayResult], final_aero_balance: f64) -> CompetitorM
         };
     }
 
-    let n = series.len() as f64;
+    let total_hours: f64 = series.iter().map(|d| d.duration_hours.max(1e-6)).sum();
     let total_revenue_usd: f64 = series.iter().map(|d| d.day_revenue_usd).sum();
-    let realized_apr_pct = series.iter().map(|d| d.annualized_apr_pct).sum::<f64>() / n;
+    // Duration-weighted mean and variance so mixed adaptive intervals (e.g. 24h calm + 3h surge)
+    // do not overweight high-frequency slices.
+    let realized_apr_pct = series
+        .iter()
+        .map(|d| d.annualized_apr_pct * d.duration_hours.max(1e-6))
+        .sum::<f64>()
+        / total_hours;
     let variance = series
         .iter()
-        .map(|d| (d.annualized_apr_pct - realized_apr_pct).powi(2))
+        .map(|d| (d.annualized_apr_pct - realized_apr_pct).powi(2) * d.duration_hours.max(1e-6))
         .sum::<f64>()
-        / n;
+        / total_hours;
 
     CompetitorMetrics {
         realized_apr_pct,
@@ -619,6 +636,8 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             day,
             era: ProtocolEra::V3,
+            start_block: None,
+            start_timestamp: None,
             block_number: 55_000_000,
             block_timestamp: day.end_ts() - 60,
             duration_hours: 24.0,
@@ -644,7 +663,6 @@ mod tests {
                         spot_price_usd: 1.0,
                         source: RewardSource::TradingFee,
                     }],
-                    substep_fees_usd: Vec::new(),
                 },
                 PoolDayFacts {
                     pool_id: thin_pool,
@@ -665,7 +683,6 @@ mod tests {
                         spot_price_usd: 1.0,
                         source: RewardSource::BribeIncentive,
                     }],
-                    substep_fees_usd: Vec::new(),
                 },
             ],
         }
@@ -1065,5 +1082,64 @@ mod tests {
             "fixed-term revenue must decline each day as Allocation Power decays"
         );
         assert_eq!(r_exp.competitors[0].metrics.total_revenue_usd, 0.0);
+    }
+
+    #[test]
+    fn adaptive_mixed_24h_and_3h_intervals_weight_metrics_by_duration_hours() {
+        let day0 = make_day("2026-11-01", 2_400.0, 0.0, 0.50);
+        let day1_24h = make_day("2026-11-02", 2_400.0, 0.0, 0.50);
+
+        // Split day 2026-11-03 into 8 × 3h intervals with equal total revenue ($2,400/24h = $300/3h).
+        let base_ts = UtcDay::parse_iso("2026-11-03").unwrap().start_ts();
+        let mut mixed = vec![day0.clone(), day1_24h.clone()];
+        for k in 0..8 {
+            let mut slice = make_day("2026-11-03", 300.0, 0.0, 0.50);
+            slice.duration_hours = 3.0;
+            slice.start_timestamp = Some(base_ts + k * 3 * 3_600);
+            slice.block_timestamp = base_ts + (k + 1) * 3 * 3_600;
+            mixed.push(slice);
+        }
+
+        let mut uniform = vec![day0, day1_24h, make_day("2026-11-03", 2_400.0, 0.0, 0.50)];
+        // Normalize uniform day timestamps cleanly.
+        uniform[2].duration_hours = 24.0;
+
+        let p0 = mixed[0].pools[0].pool_id.clone();
+        let mut voter_days = BTreeMap::new();
+        voter_days.insert(
+            ObservedVoterId::FortyAcres,
+            vec![FinalizedVoterDay {
+                schema_version: SCHEMA_VERSION,
+                voter: ObservedVoterId::FortyAcres,
+                day: mixed[0].day,
+                era: ProtocolEra::V3,
+                block_number: mixed[0].block_number,
+                block_timestamp: mixed[0].block_timestamp,
+                total_allocated_aero: 1_000_000.0,
+                weights: BTreeMap::from([(p0, 1.0)]),
+            }],
+        );
+        let req = BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
+            competitors: vec![CompetitorSpec::Observed {
+                id: "40a".to_string(),
+                label: "40acres".to_string(),
+                voter: ObservedVoterId::FortyAcres,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+            }],
+        };
+
+        let r_uni = run_backtest(&uniform, &voter_days, &req).unwrap();
+        let r_mix = run_backtest(&mixed, &voter_days, &req).unwrap();
+        let m_uni = &r_uni.competitors[0].metrics;
+        let m_mix = &r_mix.competitors[0].metrics;
+        assert!((m_uni.total_revenue_usd - m_mix.total_revenue_usd).abs() < 1e-6);
+        assert!((m_uni.realized_apr_pct - m_mix.realized_apr_pct).abs() < 1e-6);
+        assert!(m_mix.apr_volatility_pct < 1e-6);
     }
 }
