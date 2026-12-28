@@ -459,6 +459,7 @@ where
             end_day: req.end_day,
             liquidation: req.liquidation,
             stake_lock: req.stake_lock,
+            era: aero_autovoter_core::engine::BacktestEra::V3,
             competitors: observed_specs,
         };
         let obs_res =
@@ -506,6 +507,7 @@ where
                 end_day: None,
                 liquidation: req.liquidation,
                 stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+                era: aero_autovoter_core::engine::BacktestEra::V3,
                 competitors: vec![CompetitorSpec::Observed {
                     id: "40a".to_string(),
                     label: "40acres Relayer".to_string(),
@@ -844,6 +846,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::default(),
             stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+            era: aero_autovoter_core::engine::BacktestEra::V3,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "native".to_string(),
                 label: "Native".to_string(),

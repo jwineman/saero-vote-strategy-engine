@@ -88,6 +88,10 @@ impl LocalFileSnapshotStore {
         self.root.join("index").join("compacted_v1.json")
     }
 
+    fn compacted_v2_path(&self) -> PathBuf {
+        self.root.join("index").join("compacted_v2.json")
+    }
+
     fn write_once_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), StoreError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
@@ -130,14 +134,41 @@ impl LocalFileSnapshotStore {
         Ok(())
     }
 
-    /// Scans all immutable per-day blobs and atomically writes `index/compacted_v1.json`.
+    /// Scans all immutable per-day **V3** blobs and atomically writes `index/compacted_v1.json`.
+    /// Legacy V2 blobs live separately in `index/compacted_v2.json` via [`Self::rebuild_compacted_index_v2`].
     pub fn rebuild_compacted_index(&self) -> Result<CompactedHistory, StoreError> {
+        self.rebuild_compacted_for_era(ProtocolEra::V3, &self.compacted_path(), true)
+    }
+
+    /// Scans all immutable per-day **Legacy V2** blobs under `market/v2/` and atomically writes
+    /// `index/compacted_v2.json` (kept strictly isolated from live V3 recommendations & WASM).
+    pub fn rebuild_compacted_index_v2(&self) -> Result<CompactedHistory, StoreError> {
+        self.rebuild_compacted_for_era(ProtocolEra::LegacyV2, &self.compacted_v2_path(), false)
+    }
+
+    /// Loads `index/compacted_v2.json` if present, otherwise returns an empty `CompactedHistory`.
+    pub fn load_compacted_v2(&self) -> Result<CompactedHistory, StoreError> {
+        let path = self.compacted_v2_path();
+        if !path.exists() {
+            return Ok(CompactedHistory {
+                schema_version: SCHEMA_VERSION,
+                market_days: Vec::new(),
+                voter_days: Vec::new(),
+            });
+        }
+        let raw = fs::read(&path).map_err(|e| StoreError::Io(e.to_string()))?;
+        serde_json::from_slice(&raw).map_err(|e| StoreError::Serialization(e.to_string()))
+    }
+
+    fn rebuild_compacted_for_era(
+        &self,
+        era: ProtocolEra,
+        out_path: &Path,
+        include_voters: bool,
+    ) -> Result<CompactedHistory, StoreError> {
         let mut market_days = Vec::new();
-        for era in [ProtocolEra::LegacyV2, ProtocolEra::V3] {
-            let dir = self.root.join("market").join(Self::era_slug(era));
-            if !dir.exists() {
-                continue;
-            }
+        let dir = self.root.join("market").join(Self::era_slug(era));
+        if dir.exists() {
             for entry in fs::read_dir(&dir).map_err(|e| StoreError::Io(e.to_string()))? {
                 let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
                 let path = entry.path();
@@ -153,16 +184,16 @@ impl LocalFileSnapshotStore {
         market_days.sort_by_key(|d| (d.block_timestamp, d.era));
 
         let mut voter_days: Vec<FinalizedVoterDay> = Vec::new();
-        let voter_root = self.root.join("voter");
-        if voter_root.exists() {
-            for voter_entry in
-                fs::read_dir(&voter_root).map_err(|e| StoreError::Io(e.to_string()))?
-            {
-                let voter_entry = voter_entry.map_err(|e| StoreError::Io(e.to_string()))?;
-                if !voter_entry.path().is_dir() {
-                    continue;
-                }
-                for era in [ProtocolEra::LegacyV2, ProtocolEra::V3] {
+        if include_voters {
+            let voter_root = self.root.join("voter");
+            if voter_root.exists() {
+                for voter_entry in
+                    fs::read_dir(&voter_root).map_err(|e| StoreError::Io(e.to_string()))?
+                {
+                    let voter_entry = voter_entry.map_err(|e| StoreError::Io(e.to_string()))?;
+                    if !voter_entry.path().is_dir() {
+                        continue;
+                    }
                     let era_dir = voter_entry.path().join(Self::era_slug(era));
                     if !era_dir.exists() {
                         continue;
@@ -184,8 +215,8 @@ impl LocalFileSnapshotStore {
                     }
                 }
             }
+            voter_days.sort_by_key(|v| (v.day, v.era));
         }
-        voter_days.sort_by_key(|v| (v.day, v.era));
 
         let compacted = CompactedHistory {
             schema_version: SCHEMA_VERSION,
@@ -193,7 +224,6 @@ impl LocalFileSnapshotStore {
             voter_days,
         };
 
-        let out_path = self.compacted_path();
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
         }
@@ -201,7 +231,7 @@ impl LocalFileSnapshotStore {
         let payload =
             serde_json::to_vec(&compacted).map_err(|e| StoreError::Serialization(e.to_string()))?;
         fs::write(&tmp_path, &payload).map_err(|e| StoreError::Io(e.to_string()))?;
-        fs::rename(&tmp_path, &out_path).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::rename(&tmp_path, out_path).map_err(|e| StoreError::Io(e.to_string()))?;
 
         Ok(compacted)
     }
