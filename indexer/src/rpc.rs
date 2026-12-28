@@ -1,20 +1,27 @@
 pub use aero_autovoter_core::abi::{
-    decode_abi_address, decode_abi_address_array, decode_abi_string, pad_addr, pad_u256,
-    parse_u256_f64, parse_u256_u64, selector,
+    MULTICALL3, decode_abi_address, decode_abi_address_array, decode_abi_string,
+    decode_multicall3_aggregate3, encode_multicall3_aggregate3, pad_addr, pad_u256, parse_u256_f64,
+    parse_u256_u64, selector,
 };
 use aero_autovoter_core::types::Address;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 pub const DEFAULT_BASE_RPC: &str = "https://mainnet.base.org";
 pub const FALLBACK_DRPC: &str = "https://base.drpc.org";
 const DEFAULT_BATCH_SIZE: usize = 20;
 const DRPC_FREE_MAX_BATCH: usize = 3;
+/// Number of sub-calls packed into one `Multicall3.aggregate3` request.
+/// Turns `100` RPC sub-requests into `1` HTTP request across Alchemy, Base public RPC, and dRPC.
+const MULTICALL3_CHUNK_SIZE: usize = 100;
 
 fn endpoint_max_batch(url: &str) -> usize {
     if url.contains("drpc.org") {
@@ -98,11 +105,14 @@ pub fn resolve_rpc_pool() -> Vec<String> {
     urls
 }
 
-/// Round-robin multi-RPC client with automatic per-chunk failover.
+/// Round-robin multi-RPC client packing calls into `Multicall3.aggregate3` across all endpoints
+/// (one in-flight request per endpoint with per-endpoint `429` cooldown and JSON-RPC batch fallback).
+#[derive(Clone)]
 pub struct RpcPool {
     http: Client,
-    urls: Vec<String>,
-    rr_idx: AtomicUsize,
+    urls: Arc<Vec<String>>,
+    rr_idx: Arc<AtomicUsize>,
+    cooldown_until: Arc<Mutex<Vec<Option<Instant>>>>,
 }
 
 impl RpcPool {
@@ -116,10 +126,12 @@ impl RpcPool {
         } else {
             urls
         };
+        let n = urls.len();
         Ok(Self {
             http,
-            urls,
-            rr_idx: AtomicUsize::new(0),
+            urls: Arc::new(urls),
+            rr_idx: Arc::new(AtomicUsize::new(0)),
+            cooldown_until: Arc::new(Mutex::new(vec![None; n])),
         })
     }
 
@@ -128,13 +140,9 @@ impl RpcPool {
         self.urls.len()
     }
 
-    fn next_url(&self) -> &str {
-        let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed);
-        &self.urls[idx % self.urls.len()]
-    }
-
     /// Selects the next round-robin endpoint capable of handling `batch_len` calls
     /// (skipping free-tier `drpc.org` when `batch_len > 3` to avoid HTTP 400 code 31 retries).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn next_batch_url(&self, batch_len: usize) -> &str {
         let n = self.urls.len();
         let start = self.rr_idx.fetch_add(1, Ordering::Relaxed);
@@ -147,6 +155,34 @@ impl RpcPool {
         &self.urls[start % n]
     }
 
+    async fn pick_endpoint(&self, min_batch: usize) -> (usize, String) {
+        let n = self.urls.len();
+        let start = self.rr_idx.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        let cds = self.cooldown_until.lock().await;
+        // Prefer a healthy (not cooled-down) endpoint supporting `min_batch`.
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let ready = cds[idx].is_none_or(|until| until <= now);
+            if ready && endpoint_max_batch(&self.urls[idx]) >= min_batch {
+                return (idx, self.urls[idx].clone());
+            }
+        }
+        // Otherwise pick the endpoint whose cooldown expires earliest.
+        let best_idx = (0..n)
+            .filter(|&i| endpoint_max_batch(&self.urls[i]) >= min_batch)
+            .min_by_key(|&i| cds[i].unwrap_or(now))
+            .unwrap_or(start % n);
+        (best_idx, self.urls[best_idx].clone())
+    }
+
+    async fn mark_cooldown(&self, idx: usize, dur: Duration) {
+        let mut cds = self.cooldown_until.lock().await;
+        if let Some(slot) = cds.get_mut(idx) {
+            *slot = Some(Instant::now() + dur);
+        }
+    }
+
     pub async fn rpc_single(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let payload = json!({
             "jsonrpc": "2.0",
@@ -155,26 +191,96 @@ impl RpcPool {
             "params": params,
         });
         for attempt in 0..6 {
-            let url = self.next_url();
-            if let Ok(resp) = self.http.post(url).json(&payload).send().await
-                && let Ok(val) = resp.json::<Value>().await
-                && val.get("result").is_some()
-            {
-                return Ok(val);
+            let (ep_idx, url) = self.pick_endpoint(1).await;
+            match self.http.post(&url).json(&payload).send().await {
+                Ok(resp) if resp.status().as_u16() == 429 => {
+                    self.mark_cooldown(ep_idx, Duration::from_secs(2 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Ok(resp) => {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if val.get("result").is_some() {
+                            return Ok(val);
+                        }
+                        if val
+                            .get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_i64)
+                            == Some(-32007)
+                        {
+                            self.mark_cooldown(
+                                ep_idx,
+                                Duration::from_secs(2 * (attempt as u64 + 1)),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Err(_) => {}
             }
-            sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+            sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
         }
         Err(RpcError::Exhausted(format!("method {method} failed")))
     }
 
-    /// Executes batched `eth_call`s at an explicit historical `block_tag` (`0x...`),
-    /// round-robining chunks across all endpoints in the pool.
-    pub async fn eth_call_batch<S: AsRef<str>>(
+    async fn execute_multicall_chunk(
         &self,
-        calls: &[(S, String)],
+        calls: &[(String, String)],
         block_tag: &str,
-    ) -> Result<Vec<Option<String>>, RpcError> {
-        let chunk_size = self
+    ) -> Option<Vec<Option<String>>> {
+        let calldata = encode_multicall3_aggregate3(calls);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_call",
+            "params": [{"to": MULTICALL3, "data": calldata}, block_tag],
+        });
+        for attempt in 0..4 {
+            let (ep_idx, url) = self.pick_endpoint(1).await;
+            match self.http.post(&url).json(&payload).send().await {
+                Ok(resp) if resp.status().as_u16() == 429 => {
+                    self.mark_cooldown(ep_idx, Duration::from_secs(2 * (attempt as u64 + 1)))
+                        .await;
+                }
+                Ok(resp) => {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(hex) = val.get("result").and_then(Value::as_str)
+                            && let Some(decoded) =
+                                decode_multicall3_aggregate3(Some(hex), calls.len())
+                        {
+                            return Some(decoded);
+                        }
+                        let err_code = val
+                            .get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_i64);
+                        if err_code == Some(-32007) || err_code == Some(429) {
+                            self.mark_cooldown(
+                                ep_idx,
+                                Duration::from_secs(2 * (attempt as u64 + 1)),
+                            )
+                            .await;
+                        } else if err_code == Some(3) {
+                            // Contract missing/reverted on this block: let plain fallback handle it.
+                            return None;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+        }
+        None
+    }
+
+    async fn execute_plain_batch(
+        &self,
+        base_id: usize,
+        calls: &[(String, String)],
+        block_tag: &str,
+    ) -> Vec<Option<String>> {
+        let mut out = vec![None; calls.len()];
+        let max_sub = self
             .urls
             .iter()
             .map(|u| endpoint_max_batch(u))
@@ -182,32 +288,34 @@ impl RpcPool {
             .unwrap_or(DEFAULT_BATCH_SIZE)
             .min(DEFAULT_BATCH_SIZE)
             .max(1);
-        let inter_chunk_ms = if self.urls.len() > 1 { 60 } else { 200 };
-        let mut out = vec![None; calls.len()];
 
-        for (start, chunk) in calls.chunks(chunk_size).enumerate() {
-            let base_id = start * chunk_size;
-            let mut pending: Vec<usize> = (0..chunk.len()).collect();
-
+        for (sub_off, sub) in calls.chunks(max_sub).enumerate() {
+            let sub_base = base_id + sub_off * max_sub;
+            let mut pending: Vec<usize> = (0..sub.len()).collect();
             for attempt in 0..6 {
                 if pending.is_empty() {
                     break;
                 }
-                let url = self.next_batch_url(pending.len());
+                let (ep_idx, url) = self.pick_endpoint(pending.len()).await;
                 let payload: Vec<Value> = pending
                     .iter()
                     .map(|&idx| {
                         json!({
                             "jsonrpc": "2.0",
-                            "id": base_id + idx,
+                            "id": sub_base + idx,
                             "method": "eth_call",
-                            "params": [{"to": chunk[idx].0.as_ref(), "data": chunk[idx].1}, block_tag],
+                            "params": [{"to": sub[idx].0, "data": sub[idx].1}, block_tag],
                         })
                     })
                     .collect();
 
                 let mut next_pending = Vec::new();
-                match self.http.post(url).json(&payload).send().await {
+                match self.http.post(&url).json(&payload).send().await {
+                    Ok(resp) if resp.status().as_u16() == 429 => {
+                        self.mark_cooldown(ep_idx, Duration::from_secs(2 * (attempt as u64 + 1)))
+                            .await;
+                        next_pending = pending;
+                    }
                     Ok(resp) => match resp.json::<Value>().await {
                         Ok(Value::Array(items)) => {
                             let mut by_id: HashMap<usize, Value> = HashMap::new();
@@ -217,11 +325,11 @@ impl RpcPool {
                                 }
                             }
                             for idx in pending {
-                                match by_id.get(&(base_id + idx)) {
+                                match by_id.get(&(sub_base + idx)) {
                                     Some(it)
                                         if it.get("result").and_then(Value::as_str).is_some() =>
                                     {
-                                        out[base_id + idx] = it
+                                        out[sub_off * max_sub + idx] = it
                                             .get("result")
                                             .and_then(Value::as_str)
                                             .map(str::to_string);
@@ -233,8 +341,21 @@ impl RpcPool {
                                             .and_then(Value::as_i64)
                                             == Some(3) =>
                                     {
-                                        // Execution revert: do not retry.
-                                        out[base_id + idx] = None;
+                                        out[sub_off * max_sub + idx] = None;
+                                    }
+                                    Some(it)
+                                        if it
+                                            .get("error")
+                                            .and_then(|e| e.get("code"))
+                                            .and_then(Value::as_i64)
+                                            == Some(-32007) =>
+                                    {
+                                        self.mark_cooldown(
+                                            ep_idx,
+                                            Duration::from_secs(2 * (attempt as u64 + 1)),
+                                        )
+                                        .await;
+                                        next_pending.push(idx);
                                     }
                                     _ => next_pending.push(idx),
                                 }
@@ -246,10 +367,58 @@ impl RpcPool {
                 }
                 pending = next_pending;
                 if !pending.is_empty() {
-                    sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
                 }
             }
-            sleep(Duration::from_millis(inter_chunk_ms)).await;
+        }
+        out
+    }
+
+    /// Executes batched `eth_call`s at an explicit historical `block_tag` (`0x...`),
+    /// packing up to 100 calls per `Multicall3.aggregate3` request across all endpoints
+    /// (at most 1 concurrent request per endpoint) while preserving exact input ordering.
+    pub async fn eth_call_batch<S: AsRef<str>>(
+        &self,
+        calls: &[(S, String)],
+        block_tag: &str,
+    ) -> Result<Vec<Option<String>>, RpcError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concurrency = self.urls.len().max(1);
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut join_set = JoinSet::new();
+
+        for (start, chunk) in calls.chunks(MULTICALL3_CHUNK_SIZE).enumerate() {
+            let base_id = start * MULTICALL3_CHUNK_SIZE;
+            let owned_chunk: Vec<(String, String)> = chunk
+                .iter()
+                .map(|(to, data)| (to.as_ref().to_string(), data.clone()))
+                .collect();
+            let pool = self.clone();
+            let tag = block_tag.to_string();
+            let sem_clone = Arc::clone(&sem);
+
+            join_set.spawn(async move {
+                let _permit = sem_clone
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RpcError::Exhausted("semaphore closed".to_string()))?;
+                let chunk_out = match pool.execute_multicall_chunk(&owned_chunk, &tag).await {
+                    Some(res) => res,
+                    None => pool.execute_plain_batch(base_id, &owned_chunk, &tag).await,
+                };
+                Ok::<(usize, Vec<Option<String>>), RpcError>((base_id, chunk_out))
+            });
+        }
+
+        let mut out = vec![None; calls.len()];
+        while let Some(res) = join_set.join_next().await {
+            let (base_id, chunk_out) =
+                res.map_err(|e| RpcError::Exhausted(format!("batch task failed: {e}")))??;
+            for (idx, val) in chunk_out.into_iter().enumerate() {
+                out[base_id + idx] = val;
+            }
         }
         Ok(out)
     }
