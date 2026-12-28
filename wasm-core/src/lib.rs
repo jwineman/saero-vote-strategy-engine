@@ -82,6 +82,8 @@ pub struct WasmBacktestRequest {
     pub start_day: Option<UtcDay>,
     pub end_day: Option<UtcDay>,
     pub liquidation: LiquidationModel,
+    #[serde(default)]
+    pub stake_lock: aero_autovoter_core::engine::StakeLockMode,
     pub label: String,
     pub tranches: usize,
     pub cooldown_hours: u32,
@@ -417,7 +419,7 @@ where
         compounding: req.compounding,
         protocol_fee: req.protocol_fee,
         liquidation: req.liquidation,
-        stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+        stake_lock: req.stake_lock,
     };
     let sim_res =
         evaluate_strategy(&history.market_days, &strategy, &sim_cfg).map_err(|e| e.to_string())?;
@@ -452,7 +454,7 @@ where
             start_day: req.start_day,
             end_day: req.end_day,
             liquidation: req.liquidation,
-            stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+            stake_lock: req.stake_lock,
             competitors: observed_specs,
         };
         let obs_res =
@@ -856,6 +858,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::default(),
+            stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
             label: "Wasm JS".to_string(),
             tranches: 1,
             cooldown_hours: aero_autovoter_core::policy::DEFAULT_COOLDOWN_HOURS,
