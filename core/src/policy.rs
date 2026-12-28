@@ -23,6 +23,10 @@ const fn default_vf_7d_inflow_beta() -> f64 {
     0.15
 }
 
+const fn default_zero_f64() -> f64 {
+    0.0
+}
+
 const fn default_calendar_stock_haircut() -> f64 {
     0.50
 }
@@ -111,6 +115,8 @@ pub const fn default_strategy() -> StrategySpec {
         lock_days: default_lock_days(),
         min_tvl_usd: 50_000.0,
         min_votes_aero: 200_000.0,
+        fee_to_tvl_beta: default_zero_f64(),
+        fee_accel_beta: default_zero_f64(),
     }
 }
 
@@ -130,6 +136,8 @@ pub const fn default_waterfill_strategy() -> StrategySpec {
         max_weight_per_pool: default_wf_max_weight(),
         min_weight: default_wf_min_weight(),
         max_pools: default_wf_max_pools(),
+        fee_to_tvl_beta: default_zero_f64(),
+        fee_accel_beta: default_zero_f64(),
     }
 }
 
@@ -212,6 +220,12 @@ pub enum StrategySpec {
         lock_days: usize,
         min_tvl_usd: f64,
         min_votes_aero: f64,
+        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.0`).
+        #[serde(default = "default_zero_f64")]
+        fee_to_tvl_beta: f64,
+        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.0`).
+        #[serde(default = "default_zero_f64")]
+        fee_accel_beta: f64,
     },
     /// Risk-budgeted capped KKT convex water-filling over Wingman V2 Pure pool scores.
     /// Automatically weights votes proportional to pool vote depth `V_i` up to `max_weight_per_pool`,
@@ -235,6 +249,12 @@ pub enum StrategySpec {
         min_weight: f64,
         #[serde(default = "default_wf_max_pools")]
         max_pools: usize,
+        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.0`).
+        #[serde(default = "default_zero_f64")]
+        fee_to_tvl_beta: f64,
+        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.0`).
+        #[serde(default = "default_zero_f64")]
+        fee_accel_beta: f64,
     },
 }
 
@@ -308,6 +328,8 @@ struct V2ScoreParams {
     lock_days: usize,
     min_tvl_usd: f64,
     min_votes_aero: f64,
+    fee_to_tvl_beta: f64,
+    fee_accel_beta: f64,
 }
 
 fn score_v2_candidates<'a>(
@@ -350,6 +372,29 @@ fn score_v2_candidates<'a>(
     let ld = params.lock_days.max(1);
     let (n_wd_ahead, n_we_ahead) = forward_lockup_calendar(latest.day, ld);
     let stock_haircut = params.calendar_stock_haircut.clamp(0.0, 1.0);
+
+    // Market median daily fee/TVL across eligible pools for scale-free `fee_to_tvl_beta` tilting.
+    let mut eligible_fttvls: Vec<f64> = if params.fee_to_tvl_beta != 0.0 {
+        latest
+            .pools
+            .iter()
+            .filter(|p| {
+                p.tvl_usd >= params.min_tvl_usd
+                    && p.total_votes_aero >= params.min_votes_aero
+                    && (p.total_votes_aero + slice_votes) > 0.0
+            })
+            .map(|p| p.fee_to_tvl_daily(latest.duration_hours))
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let median_fee_to_tvl = median_f64(&mut eligible_fttvls).unwrap_or(0.0);
+    let fee_window_7d = if params.fee_accel_beta != 0.0 {
+        trailing_window_days(history, 7)
+    } else {
+        &[]
+    };
 
     let compute_day_apr = |day: &FinalizedMarketDay,
                            day_tvls: &HashMap<TokenId, f64>,
@@ -442,6 +487,37 @@ fn score_v2_candidates<'a>(
                 score *= (-params.vote_flow_7d_inflow_beta * v_ratio_7d.ln()).exp();
             }
 
+            // Optional pure protocol-native fee-velocity signals (zero third-party coupling).
+            if params.fee_to_tvl_beta != 0.0 && median_fee_to_tvl > 0.0 {
+                let pool_ft = p.fee_to_tvl_daily(latest.duration_hours);
+                if pool_ft > 0.0 {
+                    let ratio = (pool_ft / median_fee_to_tvl).clamp(0.25, 4.0);
+                    score *= (params.fee_to_tvl_beta * ratio.ln()).exp();
+                }
+            }
+            if params.fee_accel_beta != 0.0 {
+                let mut daily_fees_7d: Vec<f64> = fee_window_7d
+                    .iter()
+                    .filter_map(|day| {
+                        day.pools
+                            .iter()
+                            .find(|c| c.pool_id == p.pool_id)
+                            .map(|c| c.fee_stream_daily_usd(day.duration_hours))
+                    })
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .collect();
+                if daily_fees_7d.len() >= 3
+                    && let Some(med_fee) = median_f64(&mut daily_fees_7d)
+                    && med_fee > 0.0
+                {
+                    let cur_fee = p.fee_stream_daily_usd(latest.duration_hours);
+                    if cur_fee > 0.0 {
+                        let accel = (cur_fee / med_fee).clamp(0.25, 4.0);
+                        score *= (params.fee_accel_beta * accel.ln()).exp();
+                    }
+                }
+            }
+
             Some((p, score))
         })
         .collect()
@@ -476,6 +552,8 @@ pub fn recommend_weights(
         max_weight_per_pool,
         min_weight,
         max_pools,
+        fee_to_tvl_beta,
+        fee_accel_beta,
     } = *spec
     {
         let mp = max_pools.max(1);
@@ -490,6 +568,8 @@ pub fn recommend_weights(
             lock_days,
             min_tvl_usd,
             min_votes_aero,
+            fee_to_tvl_beta,
+            fee_accel_beta,
         };
         let mut cands: Vec<(&PoolDayFacts, f64)> =
             score_v2_candidates(history, probe_slice, &params, liquidation);
@@ -566,6 +646,8 @@ pub fn recommend_weights(
         lock_days,
         min_tvl_usd,
         min_votes_aero,
+        fee_to_tvl_beta,
+        fee_accel_beta,
     } = *spec
     else {
         unreachable!("WaterFillPersistent handled above");
@@ -582,6 +664,8 @@ pub fn recommend_weights(
         lock_days,
         min_tvl_usd,
         min_votes_aero,
+        fee_to_tvl_beta,
+        fee_accel_beta,
     };
     let mut scored = score_v2_candidates(history, slice_votes, &params, liquidation);
     scored.retain(|(_, score)| score.is_finite() && *score > 0.0);
@@ -1385,6 +1469,8 @@ mod tests {
             lock_days: 3,
             min_tvl_usd: 50_000.0,
             min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let weights = recommend_weights(&history, &spec, 23_000.0, &LiquidationModel::default());
         assert_eq!(weights.len(), 1);
@@ -1418,6 +1504,8 @@ mod tests {
             lock_days: 3,
             min_tvl_usd: 50_000.0,
             min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let weights = recommend_weights(&history, &spec, 23_000.0, &LiquidationModel::default());
         assert_eq!(weights.len(), 2);
@@ -1653,6 +1741,8 @@ mod tests {
             lock_days: 3,
             min_tvl_usd: 50_000.0,
             min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let w = recommend_weights(&hist, &spec, 23_000.0, &LiquidationModel::default());
         assert!(
@@ -1714,11 +1804,76 @@ mod tests {
             lock_days: DEFAULT_LOCK_DAYS,
             min_tvl_usd: 50_000.0,
             min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let w = recommend_weights(&history, &spec, 10_000.0, &LiquidationModel::default());
         assert!(
             w.contains_key(&PoolId::parse(steady_high).unwrap()),
             "expected steady high-mean zero-CV pool to win, got {w:?}"
+        );
+    }
+
+    #[test]
+    fn native_fee_to_tvl_and_accel_betas_tilt_without_third_party_signals() {
+        let efficient_id = "0x00000000000000000000000000000000000000a1";
+        let bloated_id = "0x00000000000000000000000000000000000000a2";
+
+        // Same votes & fees (equal base APR), but efficient_id has 10x smaller TVL (10x higher fee/TVL)
+        // and accelerates 2x on the latest day vs its 7d baseline.
+        let mut history = Vec::new();
+        for d in 0..7 {
+            let eff_fee = if d == 6 { 600.0 } else { 300.0 };
+            history.push(make_day(
+                20_790 + d,
+                vec![
+                    make_pool(efficient_id, 1_000_000.0, 200_000.0, eff_fee),
+                    make_pool(bloated_id, 1_000_000.0, 2_000_000.0, 300.0),
+                ],
+            ));
+        }
+
+        let eff_pool = PoolId::parse(efficient_id).unwrap();
+        let bloated_pool = PoolId::parse(bloated_id).unwrap();
+
+        let accel_pos = StrategySpec::DefaultStrategy {
+            top_n: 1,
+            lookback_days: 7,
+            apr_cap_pct: 40.0,
+            vol_penalty: 0.0,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: DEFAULT_LOCK_DAYS,
+            min_tvl_usd: 50_000.0,
+            min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.25,
+            fee_accel_beta: 0.25,
+        };
+        let w_pos = recommend_weights(&history, &accel_pos, 10_000.0, &LiquidationModel::default());
+        assert!(
+            w_pos.contains_key(&eff_pool),
+            "positive fee_to_tvl/accel tilt should pick efficient accelerating pool, got {w_pos:?}"
+        );
+
+        let accel_neg = StrategySpec::DefaultStrategy {
+            top_n: 1,
+            lookback_days: 7,
+            apr_cap_pct: 40.0,
+            vol_penalty: 0.0,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: DEFAULT_LOCK_DAYS,
+            min_tvl_usd: 50_000.0,
+            min_votes_aero: 200_000.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: -1.0,
+        };
+        let w_neg = recommend_weights(&history, &accel_neg, 10_000.0, &LiquidationModel::default());
+        assert!(
+            w_neg.contains_key(&bloated_pool),
+            "negative fee_accel_beta should fade spiking pool in favor of steady pool, got {w_neg:?}"
         );
     }
 }

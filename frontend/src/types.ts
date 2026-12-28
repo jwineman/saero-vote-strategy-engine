@@ -13,6 +13,8 @@ export type StrategySpec =
       lock_days?: number;
       min_tvl_usd: number;
       min_votes_aero: number;
+      fee_to_tvl_beta?: number;
+      fee_accel_beta?: number;
     }
   | {
       kind: 'water_fill_persistent';
@@ -28,6 +30,8 @@ export type StrategySpec =
       max_weight_per_pool?: number;
       min_weight?: number;
       max_pools?: number;
+      fee_to_tvl_beta?: number;
+      fee_accel_beta?: number;
     };
 
 export type ObservedVoterId =
@@ -76,6 +80,7 @@ export interface DayResult {
   usdc_claimed_cumulative: number;
   day_revenue_usd: number;
   annualized_apr_pct: number;
+  fee_match_pct?: number;
   allocations: Record<string, number>;
 }
 
@@ -84,6 +89,7 @@ export interface CompetitorMetrics {
   total_revenue_usd: number;
   final_aero_balance: number;
   apr_volatility_pct: number;
+  fee_match_ratio_pct?: number;
   days_evaluated: number;
 }
 
