@@ -7,9 +7,9 @@ use aero_autovoter_core::engine::{
 use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
-    DEFAULT_COOLDOWN_HOURS, DEFAULT_LOCK_DAYS, DEFAULT_STAKE_AERO, NftStake, StrategySpec,
-    assign_weights_across_nfts, build_mining_rows, build_vote_recommendation,
-    recommended_scale_params, weights_to_integer_pct,
+    DEFAULT_COOLDOWN_HOURS, DEFAULT_FEE_ACCEL_BETA, DEFAULT_FEE_TO_TVL_BETA, DEFAULT_LOCK_DAYS,
+    DEFAULT_STAKE_AERO, NftStake, StrategySpec, assign_weights_across_nfts, build_mining_rows,
+    build_vote_recommendation, recommended_scale_params, weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -843,8 +843,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 lock_days,
                                 min_tvl_usd: 50_000.0,
                                 min_votes_aero: 200_000.0,
-                                fee_to_tvl_beta: 0.0,
-                                fee_accel_beta: 0.0,
+                                fee_to_tvl_beta: DEFAULT_FEE_TO_TVL_BETA,
+                                fee_accel_beta: DEFAULT_FEE_ACCEL_BETA,
                             },
                             tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
                             cooldown_hours: cd_hours,
@@ -868,8 +868,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                                 max_weight_per_pool: 0.34,
                                 min_weight: 0.015,
                                 max_pools: 25,
-                                fee_to_tvl_beta: 0.0,
-                                fee_accel_beta: 0.0,
+                                fee_to_tvl_beta: DEFAULT_FEE_TO_TVL_BETA,
+                                fee_accel_beta: DEFAULT_FEE_ACCEL_BETA,
                             },
                             tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
                             cooldown_hours: cd_hours,
@@ -1065,8 +1065,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 lock_days: DEFAULT_LOCK_DAYS,
                 min_tvl_usd: 50_000.0,
                 min_votes_aero: 200_000.0,
-                fee_to_tvl_beta: 0.0,
-                fee_accel_beta: 0.0,
+                fee_to_tvl_beta: DEFAULT_FEE_TO_TVL_BETA,
+                fee_accel_beta: DEFAULT_FEE_ACCEL_BETA,
             };
 
             let voter_map = history.voter_days_by_id();

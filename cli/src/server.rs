@@ -651,11 +651,15 @@ mod tests {
                 vote_flow_7d_inflow_beta,
                 calendar_stock_haircut,
                 lock_days,
+                fee_to_tvl_beta,
+                fee_accel_beta,
                 ..
             } => {
                 assert!((vote_flow_7d_inflow_beta - 0.15).abs() < 1e-9);
                 assert!((calendar_stock_haircut - 0.50).abs() < 1e-9);
                 assert_eq!(lock_days, 2);
+                assert!((fee_to_tvl_beta - 0.10).abs() < 1e-9);
+                assert!((fee_accel_beta - 0.10).abs() < 1e-9);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

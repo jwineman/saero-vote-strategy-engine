@@ -19,12 +19,22 @@ pub const DEFAULT_COOLDOWN_HOURS: u32 = 47;
 /// Daily-grid lockup horizon corresponding to the ~47h Allocation Cooldown (`ceil(47 / 24) = 2`).
 pub const DEFAULT_LOCK_DAYS: usize = 2;
 
+/// Default protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd`.
+pub const DEFAULT_FEE_TO_TVL_BETA: f64 = 0.10;
+
+/// Default protocol-native tilt on `latest_daily_fee / median_7d_daily_fee`.
+pub const DEFAULT_FEE_ACCEL_BETA: f64 = 0.10;
+
 const fn default_vf_7d_inflow_beta() -> f64 {
     0.15
 }
 
-const fn default_zero_f64() -> f64 {
-    0.0
+const fn default_fee_to_tvl_beta() -> f64 {
+    DEFAULT_FEE_TO_TVL_BETA
+}
+
+const fn default_fee_accel_beta() -> f64 {
+    DEFAULT_FEE_ACCEL_BETA
 }
 
 const fn default_calendar_stock_haircut() -> f64 {
@@ -115,8 +125,8 @@ pub const fn default_strategy() -> StrategySpec {
         lock_days: default_lock_days(),
         min_tvl_usd: 50_000.0,
         min_votes_aero: 200_000.0,
-        fee_to_tvl_beta: default_zero_f64(),
-        fee_accel_beta: default_zero_f64(),
+        fee_to_tvl_beta: default_fee_to_tvl_beta(),
+        fee_accel_beta: default_fee_accel_beta(),
     }
 }
 
@@ -136,8 +146,8 @@ pub const fn default_waterfill_strategy() -> StrategySpec {
         max_weight_per_pool: default_wf_max_weight(),
         min_weight: default_wf_min_weight(),
         max_pools: default_wf_max_pools(),
-        fee_to_tvl_beta: default_zero_f64(),
-        fee_accel_beta: default_zero_f64(),
+        fee_to_tvl_beta: default_fee_to_tvl_beta(),
+        fee_accel_beta: default_fee_accel_beta(),
     }
 }
 
@@ -258,11 +268,11 @@ pub enum StrategySpec {
         lock_days: usize,
         min_tvl_usd: f64,
         min_votes_aero: f64,
-        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.0`).
-        #[serde(default = "default_zero_f64")]
+        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.10`).
+        #[serde(default = "default_fee_to_tvl_beta")]
         fee_to_tvl_beta: f64,
-        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.0`).
-        #[serde(default = "default_zero_f64")]
+        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.10`).
+        #[serde(default = "default_fee_accel_beta")]
         fee_accel_beta: f64,
     },
     /// Risk-budgeted capped KKT convex water-filling over Wingman V2 Pure pool scores.
@@ -287,11 +297,11 @@ pub enum StrategySpec {
         min_weight: f64,
         #[serde(default = "default_wf_max_pools")]
         max_pools: usize,
-        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.0`).
-        #[serde(default = "default_zero_f64")]
+        /// Optional protocol-native tilt on relative `fee_stream_daily_usd / tvl_usd` (default `0.10`).
+        #[serde(default = "default_fee_to_tvl_beta")]
         fee_to_tvl_beta: f64,
-        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.0`).
-        #[serde(default = "default_zero_f64")]
+        /// Optional protocol-native tilt on `latest_daily_fee / median_7d_daily_fee` (default `0.10`).
+        #[serde(default = "default_fee_accel_beta")]
         fee_accel_beta: f64,
     },
 }
@@ -526,16 +536,48 @@ fn score_v2_candidates<'a>(
             }
 
             // Optional pure protocol-native fee-velocity signals (zero third-party coupling).
-            if params.fee_to_tvl_beta != 0.0 && median_fee_to_tvl > 0.0 {
-                let pool_ft = p.fee_to_tvl_daily(latest.duration_hours);
-                if pool_ft > 0.0 {
-                    let ratio = (pool_ft / median_fee_to_tvl).clamp(0.25, 4.0);
-                    score *= (params.fee_to_tvl_beta * ratio.ln()).exp();
-                }
+            // On weekends, compare tokenized equities using their latest finalized weekday fee
+            // stream so closed-market hours don't falsely depress Monday-open rankings.
+            let (effective_daily_fee, effective_fee_to_tvl) = if stock_haircut > 0.0
+                && is_tokenized_stock_symbol(&p.symbol)
+                && latest.day.is_weekend()
+            {
+                let wd_fee = full_window
+                    .iter()
+                    .rev()
+                    .filter(|d| !d.day.is_weekend())
+                    .find_map(|d| {
+                        d.pools
+                            .iter()
+                            .find(|c| c.pool_id == p.pool_id)
+                            .map(|c| c.fee_stream_daily_usd(d.duration_hours))
+                    })
+                    .unwrap_or_else(|| p.fee_stream_daily_usd(latest.duration_hours));
+                let wd_ft = if p.tvl_usd > 0.0 && p.tvl_usd.is_finite() {
+                    wd_fee / p.tvl_usd
+                } else {
+                    0.0
+                };
+                (wd_fee, wd_ft)
+            } else {
+                (
+                    p.fee_stream_daily_usd(latest.duration_hours),
+                    p.fee_to_tvl_daily(latest.duration_hours),
+                )
+            };
+
+            if params.fee_to_tvl_beta != 0.0
+                && median_fee_to_tvl > 0.0
+                && effective_fee_to_tvl > 0.0
+            {
+                let ratio = (effective_fee_to_tvl / median_fee_to_tvl).clamp(0.25, 4.0);
+                score *= (params.fee_to_tvl_beta * ratio.ln()).exp();
             }
             if params.fee_accel_beta != 0.0 {
+                let is_stock_cal = stock_haircut > 0.0 && is_tokenized_stock_symbol(&p.symbol);
                 let mut daily_fees_7d: Vec<f64> = fee_window_7d
                     .iter()
+                    .filter(|d| !is_stock_cal || !d.day.is_weekend())
                     .filter_map(|day| {
                         day.pools
                             .iter()
@@ -547,12 +589,10 @@ fn score_v2_candidates<'a>(
                 if daily_fees_7d.len() >= 3
                     && let Some(med_fee) = median_f64(&mut daily_fees_7d)
                     && med_fee > 0.0
+                    && effective_daily_fee > 0.0
                 {
-                    let cur_fee = p.fee_stream_daily_usd(latest.duration_hours);
-                    if cur_fee > 0.0 {
-                        let accel = (cur_fee / med_fee).clamp(0.25, 4.0);
-                        score *= (params.fee_accel_beta * accel.ln()).exp();
-                    }
+                    let accel = (effective_daily_fee / med_fee).clamp(0.25, 4.0);
+                    score *= (params.fee_accel_beta * accel.ln()).exp();
                 }
             }
 
