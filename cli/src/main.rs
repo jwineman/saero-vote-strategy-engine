@@ -8,8 +8,8 @@ use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
     DEFAULT_COOLDOWN_HOURS, DEFAULT_LOCK_DAYS, DEFAULT_STAKE_AERO, NftStake, StrategySpec,
-    assign_weights_across_nfts, default_waterfill_strategy, forward_lockup_calendar,
-    recommend_weights, recommended_scale_params, weights_to_integer_pct,
+    assign_weights_across_nfts, forward_lockup_calendar, recommend_weights,
+    recommended_scale_params, weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -101,13 +101,29 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_discover_gauges: bool,
     },
-    /// Run a multi-competitor backtest (Simulated strategies + Observed 40acres)
+    /// Run a multi-competitor backtest (Simulated strategies + Observed benchmarks)
     Backtest {
         #[arg(long, default_value_t = 10_000.0)]
         initial_aero: f64,
         /// Disable AMM slippage & gas (compare Gross vs Net live with zero re-indexing)
         #[arg(long, default_value_t = false)]
         gross: bool,
+        /// Allocation Cooldown in hours (defaults to protocol ~47h)
+        #[arg(long, default_value_t = DEFAULT_COOLDOWN_HOURS)]
+        cooldown_hours: u32,
+        /// Fixed-term sAERO remaining lock days at start (omitted = Perpetual 1:1 stake)
+        #[arg(long)]
+        fixed_term_days: Option<f64>,
+        /// Optional evaluation start date (YYYY-MM-DD)
+        #[arg(long)]
+        start_day: Option<String>,
+        /// Optional evaluation end date (YYYY-MM-DD)
+        #[arg(long)]
+        end_day: Option<String>,
+        /// Optional path to a raw core `BacktestRequest` JSON file (or `-` for stdin),
+        /// providing 1:1 parity with `POST /api/backtest`
+        #[arg(long)]
+        request_json: Option<String>,
         #[command(flatten)]
         output: OutputFormatArgs,
     },
@@ -627,80 +643,145 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Backtest {
             initial_aero,
             gross,
+            cooldown_hours,
+            fixed_term_days,
+            start_day,
+            end_day,
+            request_json,
             output,
         } => {
             let history = store.load_compacted()?;
-            let liquidation = if gross {
-                LiquidationModel::gross()
+            let req = if let Some(src) = request_json {
+                let raw = if src == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&src)?
+                };
+                serde_json::from_str::<BacktestRequest>(&raw)?
             } else {
-                LiquidationModel::default()
-            };
-            let (auto_top_n, auto_tranches) = recommended_scale_params(initial_aero);
-            let req = BacktestRequest {
-                initial_aero,
-                start_day: None,
-                end_day: None,
-                liquidation,
-                stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
-                competitors: vec![
-                    CompetitorSpec::Simulated {
-                        id: "wingman_v2_pure".to_string(),
-                        label: format!("Wingman V2 Pure (Top {auto_top_n}, {auto_tranches}T)"),
-                        policy: StrategySpec::DefaultStrategy {
-                            top_n: auto_top_n,
-                            lookback_days: 7,
-                            apr_cap_pct: 40.0,
-                            vol_penalty: 0.25,
-                            vote_flow_beta: 0.20,
-                            vote_flow_7d_inflow_beta: 0.15,
-                            calendar_stock_haircut: 0.50,
-                            lock_days: DEFAULT_LOCK_DAYS,
-                            min_tvl_usd: 50_000.0,
-                            min_votes_aero: 200_000.0,
+                let liquidation = if gross {
+                    LiquidationModel::gross()
+                } else {
+                    LiquidationModel::default()
+                };
+                let start = start_day
+                    .as_deref()
+                    .map(UtcDay::parse_iso)
+                    .transpose()
+                    .map_err(|e| format!("invalid --start-day: {e}"))?;
+                let end = end_day
+                    .as_deref()
+                    .map(UtcDay::parse_iso)
+                    .transpose()
+                    .map_err(|e| format!("invalid --end-day: {e}"))?;
+                let stake_lock = match fixed_term_days {
+                    Some(rem) if rem.is_finite() && rem >= 0.0 => {
+                        aero_autovoter_core::engine::StakeLockMode::FixedTerm {
+                            remaining_days_at_start: rem,
+                        }
+                    }
+                    Some(rem) => {
+                        return Err(
+                            format!("invalid --fixed-term-days: {rem} (must be >= 0)").into()
+                        );
+                    }
+                    None => aero_autovoter_core::engine::StakeLockMode::Perpetual,
+                };
+                let cd_hours = cooldown_hours.max(1);
+                let lock_days = (cd_hours as usize).div_ceil(24).max(1);
+                let (auto_top_n, auto_tranches) = recommended_scale_params(initial_aero);
+                BacktestRequest {
+                    initial_aero,
+                    start_day: start,
+                    end_day: end,
+                    liquidation,
+                    stake_lock,
+                    competitors: vec![
+                        CompetitorSpec::Simulated {
+                            id: "wingman_v2_pure".to_string(),
+                            label: format!("Wingman V2 Pure (Top {auto_top_n}, {auto_tranches}T)"),
+                            policy: StrategySpec::DefaultStrategy {
+                                top_n: auto_top_n,
+                                lookback_days: 7,
+                                apr_cap_pct: 40.0,
+                                vol_penalty: 0.25,
+                                vote_flow_beta: 0.20,
+                                vote_flow_7d_inflow_beta: 0.15,
+                                calendar_stock_haircut: 0.50,
+                                lock_days,
+                                min_tvl_usd: 50_000.0,
+                                min_votes_aero: 200_000.0,
+                            },
+                            tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
+                            cooldown_hours: cd_hours,
+                            compounding: CompoundingMode::PayoutUsdc,
+                            protocol_fee: Bps::ZERO,
                         },
-                        tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
-                        cooldown_hours: DEFAULT_COOLDOWN_HOURS,
-                        compounding: CompoundingMode::PayoutUsdc,
-                        protocol_fee: Bps::ZERO,
-                    },
-                    CompetitorSpec::Simulated {
-                        id: "wingman_v2_waterfill".to_string(),
-                        label: format!("Wingman WaterFill ({auto_tranches}T)"),
-                        policy: default_waterfill_strategy(),
-                        tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
-                        cooldown_hours: DEFAULT_COOLDOWN_HOURS,
-                        compounding: CompoundingMode::PayoutUsdc,
-                        protocol_fee: Bps::ZERO,
-                    },
-                    CompetitorSpec::Observed {
-                        id: "forty_acres".to_string(),
-                        label: "40acres (Observed On-Chain)".to_string(),
-                        voter: ObservedVoterId::FortyAcres,
-                        compounding: CompoundingMode::PayoutUsdc,
-                        protocol_fee: Bps::ZERO,
-                    },
-                    CompetitorSpec::Observed {
-                        id: "autopilot".to_string(),
-                        label: "Autopilot (Observed On-Chain)".to_string(),
-                        voter: ObservedVoterId::Autopilot,
-                        compounding: CompoundingMode::PayoutUsdc,
-                        protocol_fee: Bps::ZERO,
-                    },
-                ],
+                        CompetitorSpec::Simulated {
+                            id: "wingman_v2_waterfill".to_string(),
+                            label: format!("Wingman WaterFill ({auto_tranches}T)"),
+                            policy: StrategySpec::WaterFillPersistent {
+                                lookback_days: 7,
+                                apr_cap_pct: 40.0,
+                                vol_penalty: 0.25,
+                                vote_flow_beta: 0.20,
+                                vote_flow_7d_inflow_beta: 0.15,
+                                calendar_stock_haircut: 0.50,
+                                lock_days,
+                                min_tvl_usd: 50_000.0,
+                                min_votes_aero: 200_000.0,
+                                max_weight_per_pool: 0.34,
+                                min_weight: 0.015,
+                                max_pools: 25,
+                            },
+                            tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
+                            cooldown_hours: cd_hours,
+                            compounding: CompoundingMode::PayoutUsdc,
+                            protocol_fee: Bps::ZERO,
+                        },
+                        CompetitorSpec::Observed {
+                            id: "forty_acres".to_string(),
+                            label: "40acres (Observed On-Chain)".to_string(),
+                            voter: ObservedVoterId::FortyAcres,
+                            compounding: CompoundingMode::PayoutUsdc,
+                            protocol_fee: Bps::ZERO,
+                        },
+                        CompetitorSpec::Observed {
+                            id: "autopilot".to_string(),
+                            label: "Autopilot (Observed On-Chain)".to_string(),
+                            voter: ObservedVoterId::Autopilot,
+                            compounding: CompoundingMode::PayoutUsdc,
+                            protocol_fee: Bps::ZERO,
+                        },
+                    ],
+                }
             };
+            let is_gross =
+                !req.liquidation.apply_amm_slippage && req.liquidation.gas_per_claim_usd <= 0.0;
             let voter_map = history.voter_days_by_id();
             let res = run_backtest(&history.market_days, &voter_map, &req)?;
             match output.format() {
                 OutputFormat::Text => {
+                    let lock_label = match req.stake_lock {
+                        aero_autovoter_core::engine::StakeLockMode::Perpetual => {
+                            "Perpetual".to_string()
+                        }
+                        aero_autovoter_core::engine::StakeLockMode::FixedTerm {
+                            remaining_days_at_start,
+                        } => format!("FixedTerm {remaining_days_at_start:.0}d"),
+                    };
                     println!(
-                        "Backtest {} .. {} ({}):",
+                        "Backtest {} .. {} ({}, {}):",
                         res.start_day.to_iso(),
                         res.end_day.to_iso(),
-                        if gross {
+                        if is_gross {
                             "GROSS"
                         } else {
                             "NET of slippage + gas"
-                        }
+                        },
+                        lock_label
                     );
                     for c in &res.competitors {
                         println!(
