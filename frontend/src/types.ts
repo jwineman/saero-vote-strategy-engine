@@ -240,6 +240,9 @@ export function recommendedScaleParams(stakeAero: number): {
   return { top_n: 12, tranches: 3 };
 }
 
+export const DEFAULT_COOLDOWN_HOURS = 47;
+export const DEFAULT_LOCK_DAYS = 2;
+
 export const DEFAULT_STRATEGY: StrategySpec = {
   kind: 'default_strategy',
   top_n: 3,
@@ -249,7 +252,7 @@ export const DEFAULT_STRATEGY: StrategySpec = {
   vote_flow_beta: 0.2,
   vote_flow_7d_inflow_beta: 0.15,
   calendar_stock_haircut: 0.5,
-  lock_days: 3,
+  lock_days: DEFAULT_LOCK_DAYS,
   min_tvl_usd: 50_000,
   min_votes_aero: 200_000,
 };
@@ -262,7 +265,7 @@ export const DEFAULT_WATERFILL_STRATEGY: StrategySpec = {
   vote_flow_beta: 0.2,
   vote_flow_7d_inflow_beta: 0.15,
   calendar_stock_haircut: 0.5,
-  lock_days: 3,
+  lock_days: DEFAULT_LOCK_DAYS,
   min_tvl_usd: 50_000,
   min_votes_aero: 200_000,
   max_weight_per_pool: 0.34,

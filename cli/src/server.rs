@@ -693,7 +693,7 @@ mod tests {
             } => {
                 assert!((vote_flow_7d_inflow_beta - 0.15).abs() < 1e-9);
                 assert!((calendar_stock_haircut - 0.50).abs() < 1e-9);
-                assert_eq!(lock_days, 3);
+                assert_eq!(lock_days, 2);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

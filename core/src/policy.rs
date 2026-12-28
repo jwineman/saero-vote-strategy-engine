@@ -12,6 +12,12 @@ const HOURS_PER_YEAR: f64 = 24.0 * 365.0;
 /// Neutral default stake (sAERO) used when a caller does not specify one.
 pub const DEFAULT_STAKE_AERO: f64 = 10_000.0;
 
+/// Protocol Allocation Cooldown in hours per `app.aero.xyz/docs` (~47h).
+pub const DEFAULT_COOLDOWN_HOURS: u32 = 47;
+
+/// Daily-grid lockup horizon corresponding to the ~47h Allocation Cooldown (`ceil(47 / 24) = 2`).
+pub const DEFAULT_LOCK_DAYS: usize = 2;
+
 const fn default_vf_7d_inflow_beta() -> f64 {
     0.15
 }
@@ -21,7 +27,7 @@ const fn default_calendar_stock_haircut() -> f64 {
 }
 
 const fn default_lock_days() -> usize {
-    3
+    DEFAULT_LOCK_DAYS
 }
 
 const fn default_wf_max_weight() -> f64 {
@@ -1018,7 +1024,7 @@ pub fn build_vote_recommendation_with_strategy(
             calendar_stock_haircut,
             ..
         } => (lock_days.max(1), calendar_stock_haircut),
-        _ => (3, 0.0),
+        _ => (DEFAULT_LOCK_DAYS, 0.0),
     };
     let lock_days = lock_days_override.unwrap_or(spec_lock_days).max(1);
     let (_, weekend_days_in_lockup) = forward_lockup_calendar(latest.day, lock_days);

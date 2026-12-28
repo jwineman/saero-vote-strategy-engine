@@ -847,7 +847,7 @@ mod tests {
             start_day: None,
             end_day: None,
             tranches: NonZeroUsize::new(1).unwrap(),
-            cooldown_hours: 72,
+            cooldown_hours: crate::policy::DEFAULT_COOLDOWN_HOURS,
             compounding: CompoundingMode::PayoutUsdc,
             protocol_fee: Bps::ZERO,
             liquidation: LiquidationModel::default(),
@@ -870,6 +870,44 @@ mod tests {
         assert!(
             (struct_res.metrics.total_revenue_usd - closure_res.metrics.total_revenue_usd).abs()
                 < 1e-9
+        );
+    }
+
+    #[test]
+    fn cooldown_47h_blocks_next_day_and_rebalances_after_two_utc_days() {
+        let days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50), // prior day 0: pool 0 wins
+            make_day("2026-11-02", 100.0, 5_000.0, 0.50), // eval idx 1 (t=0h): picks pool 0, locks
+            make_day("2026-11-03", 100.0, 5_000.0, 0.50), // eval idx 2 (t=24h): <47h, holds pool 0
+            make_day("2026-11-04", 100.0, 5_000.0, 0.50), // eval idx 3 (t=48h): >=47h, switches to pool 1
+        ];
+        let p0 = days[0].pools[0].pool_id.clone();
+        let p1 = days[0].pools[1].pool_id.clone();
+
+        let cfg = SimulatedConfig {
+            id: "cd47".to_string(),
+            label: "47h Cooldown".to_string(),
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            tranches: NonZeroUsize::new(1).unwrap(),
+            cooldown_hours: crate::policy::DEFAULT_COOLDOWN_HOURS,
+            compounding: CompoundingMode::PayoutUsdc,
+            protocol_fee: Bps::ZERO,
+            liquidation: LiquidationModel::gross(),
+        };
+
+        let strat = StrategySpec::TrailingApr { top_n: 1 };
+        let res = evaluate_strategy(&days, &strat, &cfg).unwrap();
+        assert_eq!(res.series.len(), 3);
+        assert!(res.series[0].allocations.contains_key(&p0));
+        assert!(
+            res.series[1].allocations.contains_key(&p0),
+            "at +24h (<47h cooldown), tranche must remain in pool 0"
+        );
+        assert!(
+            res.series[2].allocations.contains_key(&p1),
+            "at +48h (>=47h cooldown), tranche must rotate to pool 1"
         );
     }
 }
