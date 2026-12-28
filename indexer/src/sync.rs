@@ -671,6 +671,7 @@ pub async fn sync_v3_market_day(
             fee_tier: g.fee_tier,
             tvl_usd,
             total_votes_aero,
+            // Dynamic LP AERO emission cap (`app.aero.xyz/docs`) — on-chain cap read not yet wired.
             gauge_cap_votes: None,
             rewards,
             substep_fees_usd: Vec::new(),

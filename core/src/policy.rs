@@ -387,8 +387,7 @@ fn score_v2_candidates<'a>(
         .pools
         .iter()
         .filter(|p| {
-            !p.is_capped()
-                && p.tvl_usd >= params.min_tvl_usd
+            p.tvl_usd >= params.min_tvl_usd
                 && p.total_votes_aero >= params.min_votes_aero
                 && (p.total_votes_aero + slice_votes) > 0.0
         })
@@ -565,7 +564,7 @@ pub fn recommend_weights(
             let list = latest
                 .pools
                 .iter()
-                .filter(|p| !p.is_capped() && p.total_votes_aero > 0.0)
+                .filter(|p| p.total_votes_aero > 0.0)
                 .map(|p| {
                     let share = slice_votes / p.total_votes_aero;
                     let net_usd = net_pool_revenue_for_share(
@@ -587,7 +586,7 @@ pub fn recommend_weights(
             let list = latest
                 .pools
                 .iter()
-                .filter(|p| !p.is_capped() && (p.total_votes_aero + slice_votes) > 0.0)
+                .filter(|p| (p.total_votes_aero + slice_votes) > 0.0)
                 .map(|p| {
                     let share = slice_votes / (p.total_votes_aero + slice_votes);
                     let net_usd = net_pool_revenue_for_share(
@@ -615,7 +614,7 @@ pub fn recommend_weights(
             let list = latest
                 .pools
                 .iter()
-                .filter(|p| !p.is_capped() && (p.total_votes_aero + slice_votes) > 0.0)
+                .filter(|p| (p.total_votes_aero + slice_votes) > 0.0)
                 .map(|p| {
                     let mut fee_hist: Vec<f64> = window
                         .iter()
@@ -666,11 +665,7 @@ pub fn recommend_weights(
             let list = latest
                 .pools
                 .iter()
-                .filter(|p| {
-                    !p.is_capped()
-                        && p.tvl_usd >= min_tvl_usd
-                        && (p.total_votes_aero + slice_votes) > 0.0
-                })
+                .filter(|p| p.tvl_usd >= min_tvl_usd && (p.total_votes_aero + slice_votes) > 0.0)
                 .map(|p| {
                     let share = slice_votes / (p.total_votes_aero + slice_votes);
                     let net_usd = net_pool_revenue_for_share(
@@ -1209,9 +1204,7 @@ pub fn build_vote_recommendation_with_strategy(
                     None
                 }
             });
-            let reason = if p.is_capped() {
-                "Gauge vote cap reached".to_string()
-            } else if p.tvl_usd < min_tvl {
+            let reason = if p.tvl_usd < min_tvl {
                 format!(
                     "Below TVL floor (${:.0}k < ${:.0}k)",
                     p.tvl_usd / 1e3,
@@ -1811,6 +1804,40 @@ mod tests {
         assert!(
             w.contains_key(&PoolId::parse(steady).unwrap()),
             "expected steady pool to beat both 7d-crowded and dying pools, got {w:?}"
+        );
+    }
+
+    #[test]
+    fn capped_gauge_remains_eligible_for_saero_voters() {
+        let capped_id = "0x00000000000000000000000000000000000000e1";
+        let lower_id = "0x00000000000000000000000000000000000000e2";
+
+        let mut capped = make_pool(capped_id, 1_000_000.0, 500_000.0, 600.0);
+        capped.gauge_cap_votes = Some(900_000.0);
+        assert!(capped.is_capped());
+
+        let lower = make_pool(lower_id, 1_000_000.0, 500_000.0, 200.0);
+        let history = vec![make_day(20_797, vec![capped, lower])];
+
+        let mut spec = default_strategy();
+        if let StrategySpec::DefaultStrategy { ref mut top_n, .. } = spec {
+            *top_n = 1;
+        }
+        let w_default = recommend_weights(&history, &spec, 10_000.0, &LiquidationModel::default());
+        assert!(
+            w_default.contains_key(&PoolId::parse(capped_id).unwrap()),
+            "LP emission cap must not exclude pool from DefaultStrategy: {w_default:?}"
+        );
+
+        let w_trailing = recommend_weights(
+            &history,
+            &StrategySpec::TrailingApr { top_n: 1 },
+            10_000.0,
+            &LiquidationModel::default(),
+        );
+        assert!(
+            w_trailing.contains_key(&PoolId::parse(capped_id).unwrap()),
+            "LP emission cap must not exclude pool from TrailingApr: {w_trailing:?}"
         );
     }
 }

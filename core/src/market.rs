@@ -65,6 +65,8 @@ pub struct PoolDayFacts {
     pub fee_tier: Bps,
     pub tvl_usd: f64,
     pub total_votes_aero: f64,
+    /// Optional vote threshold where the gauge hits its **LP AERO emission cap**
+    /// (`app.aero.xyz/docs`). Does NOT block sAERO allocations or Exchange Revenue.
     pub gauge_cap_votes: Option<f64>,
     pub rewards: Vec<TokenReward>,
     /// Optional 3-hour fee integration substeps (USD) captured during sync for intraday mining.
@@ -73,6 +75,9 @@ pub struct PoolDayFacts {
 }
 
 impl PoolDayFacts {
+    /// Returns `true` when total votes reached the pool's LP AERO emission cap.
+    /// Per `app.aero.xyz/docs`, capped gauges stop minting additional AERO rewards to LPs
+    /// from new votes, but sAERO voters can still allocate and earn pro-rata Exchange Revenue.
     #[must_use]
     pub fn is_capped(&self) -> bool {
         self.gauge_cap_votes
