@@ -99,6 +99,19 @@ impl StakeLockMode {
     }
 }
 
+/// Which protocol era corpus to evaluate in a backtest (`v3` default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestEra {
+    /// Post-merger continuous `sAERO` era (`compacted_v1.json`).
+    #[default]
+    V3,
+    /// Legacy Aerodrome V2 counterfactual replay (`compacted_v2.json`, no observed voters).
+    V2,
+    /// Sequential stitched replay (`V2` leg followed by `V3` leg, resetting weights at migration).
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRequest {
     pub initial_aero: f64,
@@ -108,6 +121,9 @@ pub struct BacktestRequest {
     /// Stake lock decay mode; defaults to `Perpetual` (`1:1` non-decaying Allocation Power).
     #[serde(default)]
     pub stake_lock: StakeLockMode,
+    /// Protocol era corpus to evaluate; defaults to `BacktestEra::V3`.
+    #[serde(default)]
+    pub era: BacktestEra,
     pub competitors: Vec<CompetitorSpec>,
 }
 
@@ -495,6 +511,105 @@ fn evaluate_simulated_window(
     }
 }
 
+/// Pure era-aware entry point routing `BacktestEra::{V3, V2, All}` over strictly
+/// separated `LegacyV2` and `V3` market arrays.
+///
+/// For `BacktestEra::All`, runs V2 and V3 as two sequential legs (preventing cross-era
+/// pool-ID collisions and lookback bleed across the `2026-10-20 -> 2026-10-21` merger),
+/// carrying forward `aero_balance` and `usdc_claimed_cumulative` while recomputing
+/// unified duration-weighted metrics.
+pub fn run_backtest_with_eras(
+    v2_market_days: &[FinalizedMarketDay],
+    v3_market_days: &[FinalizedMarketDay],
+    voter_days: &BTreeMap<ObservedVoterId, Vec<FinalizedVoterDay>>,
+    request: &BacktestRequest,
+) -> Result<BacktestResult, BacktestError> {
+    match request.era {
+        BacktestEra::V3 => run_backtest(v3_market_days, voter_days, request),
+        BacktestEra::V2 => run_backtest(v2_market_days, &BTreeMap::new(), request),
+        BacktestEra::All => {
+            let v2_filtered: Vec<FinalizedMarketDay> = v2_market_days
+                .iter()
+                .filter(|d| request.start_day.is_none_or(|s| d.day >= s))
+                .filter(|d| request.end_day.is_none_or(|e| d.day <= e))
+                .cloned()
+                .collect();
+            let v3_filtered: Vec<FinalizedMarketDay> = v3_market_days
+                .iter()
+                .filter(|d| request.start_day.is_none_or(|s| d.day >= s))
+                .filter(|d| request.end_day.is_none_or(|e| d.day <= e))
+                .cloned()
+                .collect();
+
+            if v2_filtered.len() < 2 {
+                return run_backtest(&v3_filtered, voter_days, request);
+            }
+            if v3_filtered.len() < 2 {
+                return run_backtest(&v2_filtered, &BTreeMap::new(), request);
+            }
+
+            let empty_voters = BTreeMap::new();
+            let leg1 = run_backtest(&v2_filtered, &empty_voters, request)?;
+            let mut stitched = Vec::with_capacity(request.competitors.len());
+            for (spec, c1) in request.competitors.iter().zip(leg1.competitors) {
+                let leg2_req = BacktestRequest {
+                    initial_aero: c1.metrics.final_aero_balance.max(request.initial_aero),
+                    start_day: None,
+                    end_day: None,
+                    liquidation: request.liquidation,
+                    stake_lock: request.stake_lock,
+                    era: BacktestEra::V3,
+                    competitors: vec![spec.clone()],
+                };
+                let leg2 = run_backtest(&v3_filtered, voter_days, &leg2_req)?;
+                let Some(c2) = leg2.competitors.into_iter().next() else {
+                    stitched.push(c1);
+                    continue;
+                };
+                let carry_usdc = c1
+                    .series
+                    .last()
+                    .map(|d| d.usdc_claimed_cumulative)
+                    .unwrap_or(0.0);
+                let mut series = c1.series;
+                for mut row in c2.series {
+                    row.usdc_claimed_cumulative += carry_usdc;
+                    series.push(row);
+                }
+                let metrics = compute_metrics(
+                    &series,
+                    c2.metrics.final_aero_balance,
+                    c1.metrics.rotations + c2.metrics.rotations,
+                    c1.metrics.holds + c2.metrics.holds,
+                );
+                stitched.push(CompetitorResult {
+                    id: c1.id,
+                    label: c1.label,
+                    metrics,
+                    series,
+                });
+            }
+
+            let start_day = stitched
+                .iter()
+                .filter_map(|c| c.series.first().map(|d| d.day))
+                .min()
+                .unwrap_or(leg1.start_day);
+            let end_day = stitched
+                .iter()
+                .filter_map(|c| c.series.last().map(|d| d.day))
+                .max()
+                .unwrap_or(leg1.end_day);
+
+            Ok(BacktestResult {
+                start_day,
+                end_day,
+                competitors: stitched,
+            })
+        }
+    }
+}
+
 /// Single pure, stateless entry point evaluating all competitors (Simulated + Observed)
 /// against immutable `FinalizedMarketDay` and `FinalizedVoterDay` facts.
 pub fn run_backtest(
@@ -848,6 +963,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::default(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![
                 CompetitorSpec::Simulated {
                     id: "sim".to_string(),
@@ -910,6 +1026,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::default(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
                 label: "Wingman".to_string(),
@@ -960,6 +1077,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::gross(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![CompetitorSpec::Observed {
                 id: "40a".to_string(),
                 label: "40acres".to_string(),
@@ -1004,6 +1122,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::gross(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![
                 CompetitorSpec::Observed {
                     id: "zero_fee".to_string(),
@@ -1195,6 +1314,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::gross(),
             stake_lock,
+            era: BacktestEra::V3,
             competitors: vec![CompetitorSpec::Observed {
                 id: "40a".to_string(),
                 label: "40acres".to_string(),
@@ -1265,6 +1385,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::gross(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![CompetitorSpec::Observed {
                 id: "40a".to_string(),
                 label: "40acres".to_string(),
@@ -1387,6 +1508,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::gross(),
             stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::V3,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
                 label: "Sim".to_string(),
@@ -1429,5 +1551,62 @@ mod tests {
         assert!((fee_match_pct(&day, &perfect) - 100.0).abs() < 1e-9);
         assert!((fee_match_pct(&day, &half) - 50.0).abs() < 1e-9);
         assert!((fee_match_pct(&day, &miss) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn run_backtest_with_eras_stitches_v2_and_v3_sequentially_without_pool_bleed() {
+        let mut v2_d0 = make_day("2026-10-19", 1_000.0, 0.0, 0.50);
+        let mut v2_d1 = make_day("2026-10-20", 1_000.0, 0.0, 0.50);
+        v2_d0.era = ProtocolEra::LegacyV2;
+        v2_d1.era = ProtocolEra::LegacyV2;
+
+        // Distinct pool_id addresses in V3, mimicking real merger contract redeployment.
+        let v3_d0 = make_day("2026-10-21", 2_000.0, 0.0, 0.50);
+        let v3_d1 = make_day("2026-10-22", 2_000.0, 0.0, 0.50);
+
+        let policy = StrategySpec::DefaultStrategy {
+            top_n: 1,
+            lookback_days: 1,
+            apr_cap_pct: 0.0,
+            vol_penalty: 0.0,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: 2,
+            min_tvl_usd: 0.0,
+            min_votes_aero: 0.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
+        };
+        let req = BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
+            era: BacktestEra::All,
+            competitors: vec![CompetitorSpec::Simulated {
+                id: "sim".to_string(),
+                label: "Sim".to_string(),
+                policy,
+                tranches: NonZeroUsize::new(1).unwrap(),
+                cooldown_hours: 47,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+                hold_if_unchanged: false,
+            }],
+        };
+
+        let res = run_backtest_with_eras(&[v2_d0, v2_d1], &[v3_d0, v3_d1], &BTreeMap::new(), &req)
+            .unwrap();
+        let c = &res.competitors[0];
+        assert_eq!(c.series.len(), 2);
+        assert_eq!(c.series[0].iso_date, "2026-10-20");
+        assert_eq!(c.series[1].iso_date, "2026-10-22");
+        assert!(
+            c.series[1].usdc_claimed_cumulative > c.series[0].usdc_claimed_cumulative,
+            "cumulative USDC must carry across V2 -> V3 era boundary"
+        );
+        assert!(c.metrics.total_revenue_usd > c.series[0].day_revenue_usd);
     }
 }

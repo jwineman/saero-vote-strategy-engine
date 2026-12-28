@@ -232,12 +232,32 @@ async fn backtest(
     let history = store
         .load_compacted()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let v2_history = if matches!(
+        req.era,
+        aero_autovoter_core::engine::BacktestEra::V2
+            | aero_autovoter_core::engine::BacktestEra::All
+    ) {
+        store
+            .load_compacted_v2()
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+    } else {
+        aero_autovoter_core::ports::CompactedHistory {
+            schema_version: aero_autovoter_core::market::SCHEMA_VERSION,
+            market_days: Vec::new(),
+            voter_days: Vec::new(),
+        }
+    };
     let voter_map = history.voter_days_by_id();
-    let result = run_backtest(&history.market_days, &voter_map, &req)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let result = aero_autovoter_core::engine::run_backtest_with_eras(
+        &v2_history.market_days,
+        &history.market_days,
+        &voter_map,
+        &req,
+    )
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut pool_symbols: BTreeMap<PoolId, String> = BTreeMap::new();
-    for day in &history.market_days {
+    for day in v2_history.market_days.iter().chain(&history.market_days) {
         for p in &day.pools {
             pool_symbols
                 .entry(p.pool_id.clone())
@@ -426,6 +446,7 @@ async fn recommend(
                 end_day: None,
                 liquidation: liquidation.clone(),
                 stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+                era: aero_autovoter_core::engine::BacktestEra::V3,
                 competitors: vec![CompetitorSpec::Observed {
                     id: "40a".to_string(),
                     label: "40acres Relayer".to_string(),
@@ -606,6 +627,7 @@ mod tests {
             end_day: None,
             liquidation: LiquidationModel::default(),
             stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+            era: aero_autovoter_core::engine::BacktestEra::V3,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
                 label: "Wingman".to_string(),

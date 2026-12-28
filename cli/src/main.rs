@@ -2,7 +2,8 @@ mod output;
 mod server;
 
 use aero_autovoter_core::engine::{
-    BacktestRequest, BacktestResult, CompetitorSpec, CompoundingMode, run_backtest,
+    BacktestEra, BacktestRequest, BacktestResult, CompetitorSpec, CompoundingMode, run_backtest,
+    run_backtest_with_eras,
 };
 use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
@@ -121,6 +122,9 @@ enum Commands {
         /// Fixed-term sAERO remaining lock days at start (omitted = Perpetual 1:1 stake)
         #[arg(long)]
         fixed_term_days: Option<f64>,
+        /// Protocol era corpus to evaluate (`v3`, `v2`, or `all` stitched sequentially)
+        #[arg(long, default_value = "v3")]
+        era: String,
         /// Optional evaluation start date (YYYY-MM-DD)
         #[arg(long)]
         start_day: Option<String>,
@@ -775,6 +779,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             cooldown_hours,
             hold_if_unchanged,
             fixed_term_days,
+            era,
             start_day,
             end_day,
             request_json,
@@ -821,6 +826,16 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 };
                 let cd_hours = cooldown_hours.max(1);
                 let lock_days = (cd_hours as usize).div_ceil(24).max(1);
+                let parsed_era = match era.to_ascii_lowercase().as_str() {
+                    "v3" => BacktestEra::V3,
+                    "v2" => BacktestEra::V2,
+                    "all" => BacktestEra::All,
+                    other => {
+                        return Err(
+                            format!("invalid --era: {other} (expected v3, v2, or all)").into()
+                        );
+                    }
+                };
                 let (auto_top_n, auto_tranches) = recommended_scale_params(initial_aero);
                 BacktestRequest {
                     initial_aero,
@@ -828,6 +843,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     end_day: end,
                     liquidation,
                     stake_lock,
+                    era: parsed_era,
                     competitors: vec![
                         CompetitorSpec::Simulated {
                             id: "wingman_v2_pure".to_string(),
@@ -896,8 +912,22 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             let is_gross =
                 !req.liquidation.apply_amm_slippage && req.liquidation.gas_per_claim_usd <= 0.0;
+            let v2_history = if matches!(req.era, BacktestEra::V2 | BacktestEra::All) {
+                store.load_compacted_v2()?
+            } else {
+                aero_autovoter_core::ports::CompactedHistory {
+                    schema_version: aero_autovoter_core::market::SCHEMA_VERSION,
+                    market_days: Vec::new(),
+                    voter_days: Vec::new(),
+                }
+            };
             let voter_map = history.voter_days_by_id();
-            let res = run_backtest(&history.market_days, &voter_map, &req)?;
+            let res = run_backtest_with_eras(
+                &v2_history.market_days,
+                &history.market_days,
+                &voter_map,
+                &req,
+            )?;
             match output.format() {
                 OutputFormat::Text => {
                     let lock_label = match req.stake_lock {
@@ -1079,6 +1109,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     end_day: None,
                     liquidation,
                     stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+                    era: BacktestEra::V3,
                     competitors: vec![CompetitorSpec::Observed {
                         id: "40a".to_string(),
                         label: "40acres Relayer".to_string(),

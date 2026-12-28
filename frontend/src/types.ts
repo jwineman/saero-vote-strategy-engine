@@ -71,6 +71,7 @@ export interface BacktestRequest {
   start_day: number | null;
   end_day: number | null;
   liquidation: LiquidationModel;
+  era?: 'v3' | 'v2' | 'all';
   competitors: CompetitorSpec[];
 }
 
