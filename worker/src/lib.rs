@@ -42,24 +42,6 @@ const MAX_LOOKBACK_DAYS: usize = 365;
 const MAX_LOCK_DAYS: usize = 30;
 
 #[derive(Debug, Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    market_days: usize,
-    voter_days: usize,
-    start_date: Option<String>,
-    end_date: Option<String>,
-    observed_voters: Vec<ObservedVoterId>,
-}
-
-#[derive(Debug, Serialize)]
-struct PoolCatalogItem {
-    pool_id: PoolId,
-    symbol: String,
-    tvl_usd: f64,
-    total_votes_aero: f64,
-}
-
-#[derive(Debug, Serialize)]
 struct BacktestApiResponse {
     #[serde(flatten)]
     result: BacktestResult,
@@ -279,15 +261,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 Ok(h) => h,
                 Err(e) => return internal_error("/api/health", "snapshot store unavailable", &e),
             };
-            let voter_map = history.voter_days_by_id();
-            json_ok(&HealthResponse {
-                status: "ok",
-                market_days: history.market_days.len(),
-                voter_days: history.voter_days.len(),
-                start_date: history.market_days.first().map(|d| d.day.to_iso()),
-                end_date: history.market_days.last().map(|d| d.day.to_iso()),
-                observed_voters: voter_map.keys().cloned().collect(),
-            })
+            json_ok(&history.health_summary())
         })
         .get_async("/api/pools", |_req, ctx| async move {
             let now = now_unix_secs();
@@ -295,24 +269,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 Ok(h) => h,
                 Err(e) => return internal_error("/api/pools", "snapshot store unavailable", &e),
             };
-            let mut items: Vec<PoolCatalogItem> = history
-                .market_days
-                .last()
-                .map(|latest| {
-                    latest
-                        .pools
-                        .iter()
-                        .map(|p| PoolCatalogItem {
-                            pool_id: p.pool_id.clone(),
-                            symbol: p.symbol.clone(),
-                            tvl_usd: p.tvl_usd,
-                            total_votes_aero: p.total_votes_aero,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            items.sort_by(|a, b| b.total_votes_aero.total_cmp(&a.total_votes_aero));
-            json_ok(&items)
+            json_ok(&history.pool_catalog())
         })
         .get_async("/api/audit", |_req, ctx| async move {
             let now = now_unix_secs();

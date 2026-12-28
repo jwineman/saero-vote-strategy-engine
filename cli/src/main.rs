@@ -8,8 +8,8 @@ use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
     DEFAULT_COOLDOWN_HOURS, DEFAULT_LOCK_DAYS, DEFAULT_STAKE_AERO, NftStake, StrategySpec,
-    assign_weights_across_nfts, build_vote_recommendation, recommended_scale_params,
-    weights_to_integer_pct,
+    assign_weights_across_nfts, build_mining_rows, build_vote_recommendation,
+    recommended_scale_params, weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -131,6 +131,23 @@ enum Commands {
     Verify {
         #[arg(long, default_value = "fixtures/ground_truth_40a.json")]
         fixture: PathBuf,
+        #[command(flatten)]
+        output: OutputFormatArgs,
+    },
+    /// Report corpus health and finalized day range (parity with GET /api/health)
+    Health {
+        #[command(flatten)]
+        output: OutputFormatArgs,
+    },
+    /// List latest finalized pools sorted by total votes (parity with GET /api/pools)
+    Pools {
+        #[command(flatten)]
+        output: OutputFormatArgs,
+    },
+    /// Export engineered pool signal rows (parity with GET /api/mining/pools)
+    MiningPools {
+        #[arg(long, default_value_t = DEFAULT_STAKE_AERO)]
+        stake_aero: f64,
         #[command(flatten)]
         output: OutputFormatArgs,
     },
@@ -564,6 +581,84 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             println!("aero-autovoter API listening on http://{addr}");
             axum::serve(listener, app).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Health { output } => {
+            let history = store.load_compacted()?;
+            let summary = history.health_summary();
+            match output.format() {
+                OutputFormat::Text => {
+                    println!(
+                        "status={} | market_days={} | voter_days={} | range={}..{} | voters={}",
+                        summary.status,
+                        summary.market_days,
+                        summary.voter_days,
+                        summary.start_date.as_deref().unwrap_or("—"),
+                        summary.end_date.as_deref().unwrap_or("—"),
+                        summary
+                            .observed_voters
+                            .iter()
+                            .map(|v| format!("{v:?}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                fmt @ (OutputFormat::Json | OutputFormat::Xml) => {
+                    println!("{}", format_structured(&summary, "health", fmt)?);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Pools { output } => {
+            let history = store.load_compacted()?;
+            let items = history.pool_catalog();
+            match output.format() {
+                OutputFormat::Text => {
+                    println!("Latest finalized pools ({}):", items.len());
+                    for p in &items {
+                        println!(
+                            "  {:24} | votes {:10.2}M | TVL ${:11.0} | {}",
+                            p.symbol,
+                            p.total_votes_aero / 1e6,
+                            p.tvl_usd,
+                            p.pool_id.as_str()
+                        );
+                    }
+                }
+                fmt @ (OutputFormat::Json | OutputFormat::Xml) => {
+                    println!("{}", format_structured(&items, "pools", fmt)?);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::MiningPools { stake_aero, output } => {
+            let history = store.load_compacted()?;
+            let voter_map = history.voter_days_by_id();
+            let rows = build_mining_rows(
+                &history.market_days,
+                &voter_map,
+                stake_aero.max(1.0),
+                &LiquidationModel::default(),
+            );
+            match output.format() {
+                OutputFormat::Text => {
+                    println!("Pool mining signals ({} pools):", rows.len());
+                    for r in rows.iter().take(20) {
+                        println!(
+                            "  {:24} | 1d {:6.2}% | 7d med {:6.2}% | sd {:5.2}% | TVL ${:10.0} | 40a {:5.1}%",
+                            r.symbol,
+                            r.latest_net_apr_pct,
+                            r.median_7d_net_apr_pct,
+                            r.apr_7d_stdev_pct,
+                            r.tvl_usd,
+                            r.forty_acres_weight_pct
+                        );
+                    }
+                }
+                fmt @ (OutputFormat::Json | OutputFormat::Xml) => {
+                    println!("{}", format_structured(&rows, "mining_pools", fmt)?);
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Commands::Audit { output } => {

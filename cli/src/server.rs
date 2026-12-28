@@ -5,7 +5,7 @@ use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::policy::{
     PoolMiningRow, StrategySpec, VoteRecommendation, build_mining_rows, build_vote_recommendation,
 };
-use aero_autovoter_core::ports::SnapshotStore;
+use aero_autovoter_core::ports::{HealthResponse, PoolCatalogItem, SnapshotStore};
 use aero_autovoter_core::types::{Address, Bps, PoolId};
 use aero_autovoter_core::voter::ObservedVoterId;
 use aero_autovoter_indexer::calibration::{AuditReport, audit_anomalies};
@@ -29,24 +29,6 @@ use tower_http::cors::CorsLayer;
 #[derive(Clone)]
 pub struct AppState {
     pub data_dir: PathBuf,
-}
-
-#[derive(Debug, Serialize)]
-pub struct HealthResponse {
-    pub status: &'static str,
-    pub market_days: usize,
-    pub voter_days: usize,
-    pub start_date: Option<String>,
-    pub end_date: Option<String>,
-    pub observed_voters: Vec<ObservedVoterId>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PoolCatalogItem {
-    pub pool_id: PoolId,
-    pub symbol: String,
-    pub tvl_usd: f64,
-    pub total_votes_aero: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -145,15 +127,7 @@ async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, A
     let history = store
         .load_compacted()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let voter_map = history.voter_days_by_id();
-    Ok(Json(HealthResponse {
-        status: "ok",
-        market_days: history.market_days.len(),
-        voter_days: history.voter_days.len(),
-        start_date: history.market_days.first().map(|d| d.day.to_iso()),
-        end_date: history.market_days.last().map(|d| d.day.to_iso()),
-        observed_voters: voter_map.keys().cloned().collect(),
-    }))
+    Ok(Json(history.health_summary()))
 }
 
 async fn pools(State(state): State<AppState>) -> Result<Json<Vec<PoolCatalogItem>>, ApiError> {
@@ -161,24 +135,7 @@ async fn pools(State(state): State<AppState>) -> Result<Json<Vec<PoolCatalogItem
     let history = store
         .load_compacted()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut items: Vec<PoolCatalogItem> = history
-        .market_days
-        .last()
-        .map(|latest| {
-            latest
-                .pools
-                .iter()
-                .map(|p| PoolCatalogItem {
-                    pool_id: p.pool_id.clone(),
-                    symbol: p.symbol.clone(),
-                    tvl_usd: p.tvl_usd,
-                    total_votes_aero: p.total_votes_aero,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    items.sort_by(|a, b| b.total_votes_aero.total_cmp(&a.total_votes_aero));
-    Ok(Json(items))
+    Ok(Json(history.pool_catalog()))
 }
 
 async fn audit(State(state): State<AppState>) -> Result<Json<AuditReport>, ApiError> {
