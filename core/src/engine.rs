@@ -125,6 +125,10 @@ pub struct DayResult {
     pub usdc_claimed_cumulative: f64,
     pub day_revenue_usd: f64,
     pub annualized_apr_pct: f64,
+    /// L1 overlap (`0..=100%`) between this interval's allocation weights and
+    /// realized fee-stream (`TradingFee` + `Mev`) pool shares.
+    #[serde(default)]
+    pub fee_match_pct: f64,
     pub allocations: BTreeMap<PoolId, f64>,
 }
 
@@ -134,6 +138,9 @@ pub struct CompetitorMetrics {
     pub total_revenue_usd: f64,
     pub final_aero_balance: f64,
     pub apr_volatility_pct: f64,
+    /// Duration-weighted mean `fee_match_pct` (`0..=100%`) across all evaluated intervals.
+    #[serde(default)]
+    pub fee_match_ratio_pct: f64,
     pub days_evaluated: usize,
     #[serde(default)]
     pub rotations: usize,
@@ -176,6 +183,32 @@ impl fmt::Display for BacktestError {
 }
 
 impl std::error::Error for BacktestError {}
+
+/// Computes the scale-invariant **Fee-Match Ratio** (`0..=100%`):
+/// `100 × Σ_i min(w_i, fee_i / Σ_j fee_j)` across `day.pools`.
+#[must_use]
+pub fn fee_match_pct(day: &FinalizedMarketDay, allocations: &BTreeMap<PoolId, f64>) -> f64 {
+    if allocations.is_empty() {
+        return 0.0;
+    }
+    let total_fees: f64 = day.pools.iter().map(PoolDayFacts::fee_stream_usd).sum();
+    if total_fees <= 0.0 || !total_fees.is_finite() {
+        return 0.0;
+    }
+    let overlap: f64 = day
+        .pools
+        .iter()
+        .filter_map(|p| {
+            let w = allocations.get(&p.pool_id).copied()?;
+            if w <= 0.0 {
+                return None;
+            }
+            let fee_share = p.fee_stream_usd() / total_fees;
+            Some(w.min(fee_share))
+        })
+        .sum();
+    (overlap * 100.0).clamp(0.0, 100.0)
+}
 
 /// Pure settlement shared identically by `CompetitorSpec::Simulated` and
 /// `CompetitorSpec::Observed` — guarantees apples-to-apples net USD & APR math.
@@ -437,6 +470,7 @@ fn evaluate_simulated_window(
             }
         }
 
+        let day_fee_match_pct = fee_match_pct(current, &allocations);
         series.push(DayResult {
             day: current.day,
             iso_date: current.day.to_iso(),
@@ -445,6 +479,7 @@ fn evaluate_simulated_window(
             usdc_claimed_cumulative: usdc_claimed,
             day_revenue_usd,
             annualized_apr_pct,
+            fee_match_pct: day_fee_match_pct,
             allocations,
         });
 
@@ -632,6 +667,7 @@ fn evaluate_competitor(
             }
         }
 
+        let day_fee_match_pct = fee_match_pct(current, &allocations);
         series.push(DayResult {
             day: current.day,
             iso_date: current.day.to_iso(),
@@ -640,6 +676,7 @@ fn evaluate_competitor(
             usdc_claimed_cumulative: usdc_claimed,
             day_revenue_usd,
             annualized_apr_pct,
+            fee_match_pct: day_fee_match_pct,
             allocations,
         });
 
@@ -667,6 +704,7 @@ fn compute_metrics(
             total_revenue_usd: 0.0,
             final_aero_balance,
             apr_volatility_pct: 0.0,
+            fee_match_ratio_pct: 0.0,
             days_evaluated: 0,
             rotations,
             holds,
@@ -687,12 +725,18 @@ fn compute_metrics(
         .map(|d| (d.annualized_apr_pct - realized_apr_pct).powi(2) * d.duration_hours.max(1e-6))
         .sum::<f64>()
         / total_hours;
+    let fee_match_ratio_pct = series
+        .iter()
+        .map(|d| d.fee_match_pct * d.duration_hours.max(1e-6))
+        .sum::<f64>()
+        / total_hours;
 
     CompetitorMetrics {
         realized_apr_pct,
         total_revenue_usd,
         final_aero_balance,
         apr_volatility_pct: variance.sqrt(),
+        fee_match_ratio_pct,
         days_evaluated: series.len(),
         rotations,
         holds,
@@ -819,6 +863,8 @@ mod tests {
                         lock_days: 2,
                         min_tvl_usd: 0.0,
                         min_votes_aero: 0.0,
+                        fee_to_tvl_beta: 0.0,
+                        fee_accel_beta: 0.0,
                     },
                     tranches: NonZeroUsize::new(1).unwrap(),
                     cooldown_hours: 24,
@@ -1092,6 +1138,8 @@ mod tests {
             lock_days: crate::policy::DEFAULT_LOCK_DAYS,
             min_tvl_usd: 0.0,
             min_votes_aero: 0.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let res = evaluate_strategy(&days, &strat, &cfg).unwrap();
         assert_eq!(res.series.len(), 3);
@@ -1330,6 +1378,8 @@ mod tests {
             lock_days: crate::policy::DEFAULT_LOCK_DAYS,
             min_tvl_usd: 0.0,
             min_votes_aero: 0.0,
+            fee_to_tvl_beta: 0.0,
+            fee_accel_beta: 0.0,
         };
         let mk_req = |hold_if_unchanged: bool| BacktestRequest {
             initial_aero: 10_000.0,
@@ -1363,5 +1413,21 @@ mod tests {
         );
         assert_eq!(smart.competitors[0].metrics.holds, 1);
         assert_eq!(smart.competitors[0].metrics.rotations, 2);
+    }
+
+    #[test]
+    fn fee_match_pct_measures_overlap_with_realized_fee_shares() {
+        // Pool 0 generates $900 TradingFee (100% of fee stream); Pool 1 generates $100 BribeIncentive (0% fee stream).
+        let day = make_day("2026-11-01", 900.0, 100.0, 0.50);
+        let p0 = day.pools[0].pool_id.clone();
+        let p1 = day.pools[1].pool_id.clone();
+
+        let perfect = BTreeMap::from([(p0.clone(), 1.0)]);
+        let half = BTreeMap::from([(p0, 0.5), (p1.clone(), 0.5)]);
+        let miss = BTreeMap::from([(p1, 1.0)]);
+
+        assert!((fee_match_pct(&day, &perfect) - 100.0).abs() < 1e-9);
+        assert!((fee_match_pct(&day, &half) - 50.0).abs() < 1e-9);
+        assert!((fee_match_pct(&day, &miss) - 0.0).abs() < 1e-9);
     }
 }

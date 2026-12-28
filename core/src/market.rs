@@ -115,6 +115,33 @@ impl PoolDayFacts {
     pub fn gross_revenue_usd(&self) -> f64 {
         self.rewards.iter().map(TokenReward::gross_usd).sum()
     }
+
+    /// Sums volatility-driven fee-stream revenue (`TradingFee` + `Mev`),
+    /// excluding scheduled `BribeIncentive` Liquidity Payments.
+    #[must_use]
+    pub fn fee_stream_usd(&self) -> f64 {
+        self.rewards
+            .iter()
+            .filter(|r| r.source.is_fee_stream())
+            .map(TokenReward::gross_usd)
+            .sum()
+    }
+
+    /// Annualizes/normalizes fee-stream revenue to a 24h daily rate for an interval of `duration_hours`.
+    #[must_use]
+    pub fn fee_stream_daily_usd(&self, duration_hours: f64) -> f64 {
+        self.fee_stream_usd() * (24.0 / duration_hours.max(1e-6))
+    }
+
+    /// Daily fee-stream yield on total pool TVL (`fee_stream_daily_usd / tvl_usd`).
+    #[must_use]
+    pub fn fee_to_tvl_daily(&self, duration_hours: f64) -> f64 {
+        if self.tvl_usd > 0.0 && self.tvl_usd.is_finite() {
+            self.fee_stream_daily_usd(duration_hours) / self.tvl_usd
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Immutable, finalized on-chain market snapshot for one block-bounded interval
