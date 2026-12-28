@@ -417,6 +417,7 @@ where
         compounding: req.compounding,
         protocol_fee: req.protocol_fee,
         liquidation: req.liquidation,
+        stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
     };
     let sim_res =
         evaluate_strategy(&history.market_days, &strategy, &sim_cfg).map_err(|e| e.to_string())?;
@@ -451,6 +452,7 @@ where
             start_day: req.start_day,
             end_day: req.end_day,
             liquidation: req.liquidation,
+            stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
             competitors: observed_specs,
         };
         let obs_res =
@@ -497,6 +499,7 @@ where
                 start_day: None,
                 end_day: None,
                 liquidation: req.liquidation,
+                stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
                 competitors: vec![CompetitorSpec::Observed {
                     id: "40a".to_string(),
                     label: "40acres Relayer".to_string(),
@@ -834,6 +837,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::default(),
+            stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "native".to_string(),
                 label: "Native".to_string(),

@@ -58,12 +58,52 @@ impl CompetitorSpec {
     }
 }
 
+/// Maximum fixed-term `sAERO` stake duration (`4 years = 1,460 days`), per `app.aero.xyz/docs`.
+pub const MAX_STAKE_LOCK_DAYS: f64 = 4.0 * 365.0;
+
+/// How an `sAERO` stake's **Allocation Power** evolves over a backtest window (`app.aero.xyz/docs`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StakeLockMode {
+    /// Perpetual stake: `1:1` non-decaying Allocation Power.
+    #[default]
+    Perpetual,
+    /// Fixed-term stake (`6m`–`4y`): linear decay `AERO × (remaining / 4y)` toward `0` at maturity.
+    FixedTerm { remaining_days_at_start: f64 },
+}
+
+impl StakeLockMode {
+    /// Returns effective **Allocation Power** (`sAERO`) for `staked_aero` after `elapsed_days`.
+    #[must_use]
+    pub fn allocation_power(self, staked_aero: f64, elapsed_days: f64) -> f64 {
+        if !staked_aero.is_finite() || staked_aero <= 0.0 {
+            return 0.0;
+        }
+        match self {
+            Self::Perpetual => staked_aero,
+            Self::FixedTerm {
+                remaining_days_at_start,
+            } => {
+                if !remaining_days_at_start.is_finite() {
+                    return 0.0;
+                }
+                let rem = (remaining_days_at_start - elapsed_days.max(0.0))
+                    .clamp(0.0, MAX_STAKE_LOCK_DAYS);
+                staked_aero * (rem / MAX_STAKE_LOCK_DAYS)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRequest {
     pub initial_aero: f64,
     pub start_day: Option<UtcDay>,
     pub end_day: Option<UtcDay>,
     pub liquidation: LiquidationModel,
+    /// Stake lock decay mode; defaults to `Perpetual` (`1:1` non-decaying Allocation Power).
+    #[serde(default)]
+    pub stake_lock: StakeLockMode,
     pub competitors: Vec<CompetitorSpec>,
 }
 
@@ -202,6 +242,8 @@ pub struct SimulatedConfig {
     pub compounding: CompoundingMode,
     pub protocol_fee: Bps,
     pub liquidation: LiquidationModel,
+    /// Stake lock decay mode; defaults to `Perpetual` (`1:1` non-decaying Allocation Power).
+    pub stake_lock: StakeLockMode,
 }
 
 /// Evaluates any custom [`VotingStrategy`] implementation against immutable `FinalizedMarketDay`
@@ -236,7 +278,8 @@ fn evaluate_simulated_window(
 
     let tranche_count = config.tranches.get();
     let cooldown_secs = i64::from(config.cooldown_hours) * 3_600;
-    let first_ts = window[1].day.start_ts();
+    let first_day = window[1].day;
+    let first_ts = first_day.start_ts();
     let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
     let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
         .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
@@ -248,12 +291,16 @@ fn evaluate_simulated_window(
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
         let cur_ts = current.day.start_ts();
+        let elapsed_days = (current.day.days_since_epoch() - first_day.days_since_epoch()) as f64;
+        let alloc_power = config
+            .stake_lock
+            .allocation_power(aero_balance, elapsed_days);
         let needs_rotation = (0..tranche_count).any(|t| {
             tranche_weights[t].is_empty() || (cur_ts - tranche_last_rebalance[t] >= cooldown_secs)
         });
-        if needs_rotation {
+        if needs_rotation && alloc_power > 0.0 {
             let target =
-                normalize_weights(strategy.vote(&prior_days, aero_balance, &config.liquidation));
+                normalize_weights(strategy.vote(&prior_days, alloc_power, &config.liquidation));
             if !target.is_empty() {
                 for t in 0..tranche_count {
                     let can_rotate = tranche_weights[t].is_empty()
@@ -278,7 +325,7 @@ fn evaluate_simulated_window(
         let day_revenue_usd = settle_day(
             current,
             &allocations,
-            aero_balance,
+            alloc_power,
             true,
             &config.liquidation,
             config.protocol_fee,
@@ -385,7 +432,8 @@ fn evaluate_competitor(
         } => (tranches.get(), i64::from(*cooldown_hours) * 3_600),
         CompetitorSpec::Observed { .. } => (1, 0),
     };
-    let first_ts = window[1].day.start_ts();
+    let first_day = window[1].day;
+    let first_ts = first_day.start_ts();
     let mut tranche_weights: Vec<BTreeMap<PoolId, f64>> = vec![BTreeMap::new(); tranche_count];
     let mut tranche_last_rebalance: Vec<i64> = (0..tranche_count)
         .map(|t| first_ts - cooldown_secs + ((t as i64) * cooldown_secs) / (tranche_count as i64))
@@ -397,6 +445,10 @@ fn evaluate_competitor(
 
     for (offset, &current) in window[1..].iter().enumerate() {
         let idx = offset + 1;
+        let elapsed_days = (current.day.days_since_epoch() - first_day.days_since_epoch()) as f64;
+        let alloc_power = request
+            .stake_lock
+            .allocation_power(aero_balance, elapsed_days);
         let (allocations, include_dilution, observed_scale, compounding, protocol_fee) = match spec
         {
             CompetitorSpec::Simulated {
@@ -405,8 +457,11 @@ fn evaluate_competitor(
                 protocol_fee,
                 ..
             } => {
-                let target =
-                    normalize_weights(policy.vote(&prior_days, aero_balance, &request.liquidation));
+                let target = if alloc_power > 0.0 {
+                    normalize_weights(policy.vote(&prior_days, alloc_power, &request.liquidation))
+                } else {
+                    BTreeMap::new()
+                };
                 let cur_ts = current.day.start_ts();
                 for t in 0..tranche_count {
                     let can_rotate = tranche_weights[t].is_empty()
@@ -446,7 +501,7 @@ fn evaluate_competitor(
         let day_revenue_usd = match observed_scale {
             Some(scale) if scale > 0.0 => {
                 // Settle slippage & claim gas at the observed autovoter's real on-chain scale
-                // (e.g. 53M AERO pooled vault), then scale net payout to the user's `aero_balance`.
+                // (e.g. 53M AERO pooled vault), then scale net payout to the user's `alloc_power`.
                 let pooled_net = settle_day(
                     current,
                     &allocations,
@@ -455,12 +510,12 @@ fn evaluate_competitor(
                     &request.liquidation,
                     protocol_fee,
                 );
-                pooled_net * (aero_balance / scale)
+                pooled_net * (alloc_power / scale)
             }
             _ => settle_day(
                 current,
                 &allocations,
-                aero_balance,
+                alloc_power,
                 include_dilution,
                 &request.liquidation,
                 protocol_fee,
@@ -643,6 +698,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::default(),
+            stake_lock: StakeLockMode::Perpetual,
             competitors: vec![
                 CompetitorSpec::Simulated {
                     id: "sim".to_string(),
@@ -701,6 +757,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::default(),
+            stake_lock: StakeLockMode::Perpetual,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
                 label: "Wingman".to_string(),
@@ -749,6 +806,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
             competitors: vec![CompetitorSpec::Observed {
                 id: "40a".to_string(),
                 label: "40acres".to_string(),
@@ -792,6 +850,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
             competitors: vec![
                 CompetitorSpec::Observed {
                     id: "zero_fee".to_string(),
@@ -811,6 +870,7 @@ mod tests {
         };
         let net_req = BacktestRequest {
             liquidation: LiquidationModel::default(),
+            stake_lock: StakeLockMode::Perpetual,
             ..gross_req.clone()
         };
 
@@ -864,6 +924,7 @@ mod tests {
             compounding: CompoundingMode::PayoutUsdc,
             protocol_fee: Bps::ZERO,
             liquidation: LiquidationModel::default(),
+            stake_lock: StakeLockMode::Perpetual,
         };
 
         let struct_res = evaluate_strategy(&days, &AlwaysFirstPool, &cfg).unwrap();
@@ -908,6 +969,7 @@ mod tests {
             compounding: CompoundingMode::PayoutUsdc,
             protocol_fee: Bps::ZERO,
             liquidation: LiquidationModel::gross(),
+            stake_lock: StakeLockMode::Perpetual,
         };
 
         let strat = StrategySpec::DefaultStrategy {
@@ -933,5 +995,75 @@ mod tests {
             res.series[2].allocations.contains_key(&p1),
             "at +48h (>=47h cooldown), tranche must rotate to pool 1"
         );
+    }
+
+    #[test]
+    fn fixed_term_stake_decays_allocation_power_linearly_to_zero() {
+        let perp = StakeLockMode::Perpetual;
+        assert!((perp.allocation_power(10_000.0, 0.0) - 10_000.0).abs() < 1e-9);
+        assert!((perp.allocation_power(10_000.0, 1_000.0) - 10_000.0).abs() < 1e-9);
+
+        let two_yr = StakeLockMode::FixedTerm {
+            remaining_days_at_start: 730.0,
+        };
+        assert!((two_yr.allocation_power(10_000.0, 0.0) - 5_000.0).abs() < 1e-9);
+        assert!((two_yr.allocation_power(10_000.0, 365.0) - 2_500.0).abs() < 1e-9);
+        assert!((two_yr.allocation_power(10_000.0, 730.0) - 0.0).abs() < 1e-9);
+        assert!((two_yr.allocation_power(10_000.0, 900.0) - 0.0).abs() < 1e-9);
+
+        // Verify full backtest scales revenue and APR on principal down when fixed-term decays.
+        let days = vec![
+            make_day("2026-11-01", 5_000.0, 100.0, 0.50),
+            make_day("2026-11-02", 5_000.0, 100.0, 0.50),
+            make_day("2026-11-03", 5_000.0, 100.0, 0.50),
+        ];
+        let p0 = days[0].pools[0].pool_id.clone();
+        let mut voter_days = BTreeMap::new();
+        voter_days.insert(
+            ObservedVoterId::FortyAcres,
+            vec![FinalizedVoterDay {
+                schema_version: SCHEMA_VERSION,
+                voter: ObservedVoterId::FortyAcres,
+                day: days[0].day,
+                era: ProtocolEra::V3,
+                block_number: days[0].block_number,
+                block_timestamp: days[0].block_timestamp,
+                total_allocated_aero: 1_000_000.0,
+                weights: BTreeMap::from([(p0, 1.0)]),
+            }],
+        );
+        let mk_req = |stake_lock: StakeLockMode| BacktestRequest {
+            initial_aero: 10_000.0,
+            start_day: None,
+            end_day: None,
+            liquidation: LiquidationModel::gross(),
+            stake_lock,
+            competitors: vec![CompetitorSpec::Observed {
+                id: "40a".to_string(),
+                label: "40acres".to_string(),
+                voter: ObservedVoterId::FortyAcres,
+                compounding: CompoundingMode::PayoutUsdc,
+                protocol_fee: Bps::ZERO,
+            }],
+        };
+        let r_perp = run_backtest(&days, &voter_days, &mk_req(perp)).unwrap();
+        let r_2y = run_backtest(&days, &voter_days, &mk_req(two_yr)).unwrap();
+        let r_exp = run_backtest(
+            &days,
+            &voter_days,
+            &mk_req(StakeLockMode::FixedTerm {
+                remaining_days_at_start: 0.0,
+            }),
+        )
+        .unwrap();
+
+        let rev_perp = r_perp.competitors[0].series[0].day_revenue_usd;
+        let rev_2y = r_2y.competitors[0].series[0].day_revenue_usd;
+        assert!((rev_2y - rev_perp * 0.5).abs() < 1e-6);
+        assert!(
+            r_2y.competitors[0].series[1].day_revenue_usd < rev_2y,
+            "fixed-term revenue must decline each day as Allocation Power decays"
+        );
+        assert_eq!(r_exp.competitors[0].metrics.total_revenue_usd, 0.0);
     }
 }

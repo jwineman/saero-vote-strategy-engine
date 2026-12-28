@@ -468,6 +468,7 @@ async fn recommend(
                 start_day: None,
                 end_day: None,
                 liquidation: liquidation.clone(),
+                stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
                 competitors: vec![CompetitorSpec::Observed {
                     id: "40a".to_string(),
                     label: "40acres Relayer".to_string(),
@@ -646,6 +647,7 @@ mod tests {
             start_day: None,
             end_day: None,
             liquidation: LiquidationModel::default(),
+            stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
                 label: "Wingman".to_string(),

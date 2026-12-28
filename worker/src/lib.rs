@@ -618,6 +618,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                     start_day: None,
                     end_day: None,
                     liquidation,
+                    stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
                     competitors: vec![CompetitorSpec::Observed {
                         id: "40a".to_string(),
                         label: "40acres Relayer".to_string(),

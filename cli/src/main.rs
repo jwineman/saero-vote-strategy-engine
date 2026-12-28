@@ -641,6 +641,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 start_day: None,
                 end_day: None,
                 liquidation,
+                stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
                 competitors: vec![
                     CompetitorSpec::Simulated {
                         id: "wingman_v2_pure".to_string(),
