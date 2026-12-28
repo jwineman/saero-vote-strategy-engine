@@ -13,6 +13,16 @@ use tokio::time::sleep;
 
 pub const DEFAULT_BASE_RPC: &str = "https://mainnet.base.org";
 pub const FALLBACK_DRPC: &str = "https://base.drpc.org";
+const DEFAULT_BATCH_SIZE: usize = 20;
+const DRPC_FREE_MAX_BATCH: usize = 3;
+
+fn endpoint_max_batch(url: &str) -> usize {
+    if url.contains("drpc.org") {
+        DRPC_FREE_MAX_BATCH
+    } else {
+        DEFAULT_BATCH_SIZE
+    }
+}
 
 #[derive(Debug)]
 pub enum RpcError {
@@ -123,6 +133,20 @@ impl RpcPool {
         &self.urls[idx % self.urls.len()]
     }
 
+    /// Selects the next round-robin endpoint capable of handling `batch_len` calls
+    /// (skipping free-tier `drpc.org` when `batch_len > 3` to avoid HTTP 400 code 31 retries).
+    fn next_batch_url(&self, batch_len: usize) -> &str {
+        let n = self.urls.len();
+        let start = self.rr_idx.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..n {
+            let candidate = &self.urls[(start + offset) % n];
+            if endpoint_max_batch(candidate) >= batch_len {
+                return candidate;
+            }
+        }
+        &self.urls[start % n]
+    }
+
     pub async fn rpc_single(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let payload = json!({
             "jsonrpc": "2.0",
@@ -150,7 +174,14 @@ impl RpcPool {
         calls: &[(S, String)],
         block_tag: &str,
     ) -> Result<Vec<Option<String>>, RpcError> {
-        let chunk_size = 20;
+        let chunk_size = self
+            .urls
+            .iter()
+            .map(|u| endpoint_max_batch(u))
+            .max()
+            .unwrap_or(DEFAULT_BATCH_SIZE)
+            .min(DEFAULT_BATCH_SIZE)
+            .max(1);
         let inter_chunk_ms = if self.urls.len() > 1 { 60 } else { 200 };
         let mut out = vec![None; calls.len()];
 
@@ -162,7 +193,7 @@ impl RpcPool {
                 if pending.is_empty() {
                     break;
                 }
-                let url = self.next_url();
+                let url = self.next_batch_url(pending.len());
                 let payload: Vec<Value> = pending
                     .iter()
                     .map(|&idx| {
@@ -317,5 +348,29 @@ mod tests {
 
         let aero = format!("0x{:064x}{:064x}{:0<64}", 32, 4, "4145524f");
         assert_eq!(decode_abi_string(Some(&aero)).as_deref(), Some("AERO"));
+    }
+
+    #[test]
+    fn batch_url_selection_skips_drpc_for_large_batches() {
+        let pool = RpcPool::new(vec![
+            "https://base-mainnet.g.alchemy.com/v2/test".to_string(),
+            DEFAULT_BASE_RPC.to_string(),
+            FALLBACK_DRPC.to_string(),
+        ])
+        .unwrap();
+
+        for _ in 0..10 {
+            let url = pool.next_batch_url(20);
+            assert!(
+                !url.contains("drpc.org"),
+                "must never send 20-call batch to free drpc.org, got {url}"
+            );
+        }
+
+        let small_seen: Vec<&str> = (0..6).map(|_| pool.next_batch_url(3)).collect();
+        assert!(
+            small_seen.iter().any(|u| u.contains("drpc.org")),
+            "small batches (<=3) may still round-robin through drpc.org: {small_seen:?}"
+        );
     }
 }
