@@ -8,8 +8,8 @@ use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
     DEFAULT_COOLDOWN_HOURS, DEFAULT_LOCK_DAYS, DEFAULT_STAKE_AERO, NftStake, StrategySpec,
-    assign_weights_across_nfts, forward_lockup_calendar, recommend_weights,
-    recommended_scale_params, weights_to_integer_pct,
+    assign_weights_across_nfts, build_vote_recommendation, recommended_scale_params,
+    weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -837,7 +837,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             vote_flow_beta,
             output,
         } => {
-            let mut history = store.load_compacted()?;
+            let history = store.load_compacted()?;
             if history.market_days.is_empty() {
                 return Err("no finalized market snapshots found; run backfill first".into());
             }
@@ -850,22 +850,16 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             let mut nft_stakes: Vec<NftStake> = Vec::new();
             let mut current_allocs: BTreeMap<PoolId, f64> = BTreeMap::new();
-            let mut live_votes_refreshed = false;
+            let mut live_votes_map: Option<std::collections::HashMap<PoolId, f64>> = None;
 
             if !offline {
                 let gauges = load_v3_gauges(&cli.data_dir)?;
                 let rpc = RpcPool::new(resolve_rpc_pool())?;
 
-                // Refresh latest day's gauge vote denominators in memory with live on-chain votes.
-                if let Ok(live_votes) = fetch_live_gauge_votes(&rpc, &gauges).await
-                    && let Some(latest_mut) = history.market_days.last_mut()
+                if let Ok(lv) = fetch_live_gauge_votes(&rpc, &gauges).await
+                    && !lv.is_empty()
                 {
-                    for pool in &mut latest_mut.pools {
-                        if let Some(&v) = live_votes.get(&pool.pool_id) {
-                            pool.total_votes_aero = v;
-                        }
-                    }
-                    live_votes_refreshed = true;
+                    live_votes_map = Some(lv);
                 }
 
                 if let Some(ref addr_str) = wallet {
@@ -920,10 +914,9 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
 
             let latest = history.market_days.last().ok_or("empty market history")?;
-            let stake_usd = resolved_stake * latest.aero_price_usd;
             let (auto_top_n, recommended_tranches) = recommended_scale_params(resolved_stake);
             let chosen_top_n = top_n.unwrap_or(auto_top_n);
-            let (_, weekend_days_ahead) = forward_lockup_calendar(latest.day, DEFAULT_LOCK_DAYS);
+            let liquidation = LiquidationModel::default();
 
             let spec = StrategySpec::DefaultStrategy {
                 top_n: chosen_top_n,
@@ -937,12 +930,49 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 min_tvl_usd: 50_000.0,
                 min_votes_aero: 200_000.0,
             };
-            let weights = recommend_weights(
+
+            let voter_map = history.voter_days_by_id();
+            let observed_40a_apr_pct = if voter_map.contains_key(&ObservedVoterId::FortyAcres)
+                && history.market_days.len() >= 2
+            {
+                let bt_req = BacktestRequest {
+                    initial_aero: resolved_stake,
+                    start_day: None,
+                    end_day: None,
+                    liquidation,
+                    stake_lock: aero_autovoter_core::engine::StakeLockMode::Perpetual,
+                    competitors: vec![CompetitorSpec::Observed {
+                        id: "40a".to_string(),
+                        label: "40acres Relayer".to_string(),
+                        voter: ObservedVoterId::FortyAcres,
+                        compounding: CompoundingMode::PayoutUsdc,
+                        protocol_fee: Bps::ZERO,
+                    }],
+                };
+                run_backtest(&history.market_days, &voter_map, &bt_req)
+                    .ok()
+                    .and_then(|r| r.competitors.first().map(|c| c.metrics.realized_apr_pct))
+            } else {
+                None
+            };
+
+            // Same core entry point as `POST /api/recommend` for exact CLI ↔ API parity.
+            let rec = build_vote_recommendation(
                 &history.market_days,
+                live_votes_map.as_ref(),
                 &spec,
                 resolved_stake,
-                &LiquidationModel::default(),
-            );
+                &current_allocs,
+                &liquidation,
+                observed_40a_apr_pct,
+            )
+            .ok_or("unable to build vote recommendation")?;
+
+            let weights: BTreeMap<PoolId, f64> = rec
+                .target_pools
+                .iter()
+                .map(|r| (r.pool_id.clone(), f64::from(r.target_weight_pct) / 100.0))
+                .collect();
             let per_nft_allocations = if nft_stakes.len() > 1 {
                 assign_weights_across_nfts(&nft_stakes, &weights)
             } else {
@@ -954,62 +984,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             match output.format() {
                 fmt @ (OutputFormat::Json | OutputFormat::Xml) => {
-                    let allocations_json: Vec<serde_json::Value> = weights
-                        .iter()
-                        .map(|(pid, &w)| {
-                            let p = pools_by_id.get(pid);
-                            serde_json::json!({
-                                "pool_id": pid.as_str(),
-                                "gauge_id": p.and_then(|x| x.gauge_id.as_ref()).map(|g| g.as_str()),
-                                "symbol": p.map(|x| x.symbol.as_str()).unwrap_or("unknown"),
-                                "weight": w,
-                                "votes_aero": resolved_stake * w,
-                                "pool_total_votes_aero": p.map(|x| x.total_votes_aero).unwrap_or(0.0),
-                                "pool_tvl_usd": p.map(|x| x.tvl_usd).unwrap_or(0.0),
-                                "current_nft_alloc_aero": current_allocs.get(pid).copied().unwrap_or(0.0),
-                            })
-                        })
-                        .collect();
-                    let per_nft_json: Vec<serde_json::Value> = per_nft_allocations
-                        .iter()
-                        .map(|a| {
-                            let ints = weights_to_integer_pct(&a.weights);
-                            let rows: Vec<serde_json::Value> = a
-                                .weights
-                                .iter()
-                                .map(|(pid, &w)| {
-                                    let p = pools_by_id.get(pid);
-                                    serde_json::json!({
-                                        "pool_id": pid.as_str(),
-                                        "gauge_id": p.and_then(|x| x.gauge_id.as_ref()).map(|g| g.as_str()),
-                                        "symbol": p.map(|x| x.symbol.as_str()).unwrap_or("unknown"),
-                                        "weight": w,
-                                        "weight_pct_int": ints.get(pid).copied().unwrap_or(0),
-                                        "votes_aero": a.voting_power_aero * w,
-                                    })
-                                })
-                                .collect();
-                            serde_json::json!({
-                                "token_id": a.token_id,
-                                "voting_power_aero": a.voting_power_aero,
-                                "allocations": rows,
-                            })
-                        })
-                        .collect();
-                    let payload = serde_json::json!({
-                        "wallet": wallet,
-                        "nft_ids": nft_stakes.iter().map(|n| n.token_id).collect::<Vec<_>>(),
-                        "stake_aero": resolved_stake,
-                        "stake_usd_est": stake_usd,
-                        "aero_price_usd": latest.aero_price_usd,
-                        "as_of_snapshot_day": latest.day.to_iso(),
-                        "live_votes_refreshed": live_votes_refreshed,
-                        "recommended_tranches": recommended_tranches,
-                        "strategy": spec,
-                        "allocations": allocations_json,
-                        "per_nft_allocations": per_nft_json,
-                    });
-                    println!("{}", format_structured(&payload, "recommendation", fmt)?);
+                    println!("{}", format_structured(&rec, "recommendation", fmt)?);
                 }
                 OutputFormat::Text => {
                     let source_label = if let Some(ref w) = wallet {
@@ -1023,8 +998,8 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     };
                     println!(
                         "Optimal V3 Vote Recommendation ({source_label} | as of {} | live_votes={}):",
-                        latest.day.to_iso(),
-                        if live_votes_refreshed {
+                        rec.as_of_day,
+                        if rec.used_live_votes {
                             "yes"
                         } else {
                             "no (offline)"
@@ -1032,38 +1007,62 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                     );
                     println!(
                         "  Combined Voting Power: {:.2} sAERO (~${:.0} @ ${:.4}/AERO) | Top-{} | Rec. Tranches: {} (~{}h cooldown; {}/{}d weekend ahead)",
-                        resolved_stake,
-                        stake_usd,
-                        latest.aero_price_usd,
+                        rec.stake_aero,
+                        rec.stake_usd,
+                        rec.aero_price_usd,
                         chosen_top_n,
                         recommended_tranches,
                         DEFAULT_COOLDOWN_HOURS,
-                        weekend_days_ahead,
-                        DEFAULT_LOCK_DAYS
+                        rec.weekend_days_in_lockup,
+                        rec.lock_days
                     );
+                    print!(
+                        "  Est. Portfolio Net APR: {:.2}% (gross {:.2}%)",
+                        rec.est_portfolio_net_apr_pct, rec.est_portfolio_gross_apr_pct
+                    );
+                    if let (Some(a40), Some(delta)) =
+                        (rec.observed_40a_apr_pct, rec.delta_vs_40a_apr_pct)
+                    {
+                        println!(" | vs 40acres {a40:.2}% ({delta:+.2}%)");
+                    } else {
+                        println!();
+                    }
                     println!(
-                        "  {:24} | {:>7} | {:>12} | {:>11} | {:>10} | {}",
-                        "Pool", "Weight", "Votes (AERO)", "Pool Votes", "TVL (USD)", "Gauge"
+                        "  {:24} | {:>6} | {:>6} | {:>12} | {:>11} | {:>10} | {}",
+                        "Pool",
+                        "Target",
+                        "Delta",
+                        "Votes (AERO)",
+                        "Pool Votes",
+                        "TVL (USD)",
+                        "Gauge"
                     );
-                    println!("  {}", "-".repeat(115));
-                    for (pid, &w) in &weights {
-                        let p = pools_by_id.get(pid);
-                        let sym = p.map(|x| x.symbol.as_str()).unwrap_or("unknown");
-                        let pv = p.map(|x| x.total_votes_aero).unwrap_or(0.0);
-                        let tvl = p.map(|x| x.tvl_usd).unwrap_or(0.0);
-                        let gauge = p
+                    println!("  {}", "-".repeat(120));
+                    for row in &rec.target_pools {
+                        let gauge = pools_by_id
+                            .get(&row.pool_id)
                             .and_then(|x| x.gauge_id.as_ref())
                             .map(|g| g.as_str())
                             .unwrap_or("—");
                         println!(
-                            "  {:24} | {:6.2}% | {:12.1} | {:10.2}M | ${:9.0} | {}",
-                            sym,
-                            w * 100.0,
-                            resolved_stake * w,
-                            pv / 1e6,
-                            tvl,
+                            "  {:24} | {:5}% | {:+5}% | {:12.1} | {:10.2}M | ${:9.0} | {}",
+                            row.symbol,
+                            row.target_weight_pct,
+                            row.delta_weight_pct,
+                            rec.stake_aero * (f64::from(row.target_weight_pct) / 100.0),
+                            row.total_votes_aero / 1e6,
+                            row.tvl_usd,
                             gauge
                         );
+                    }
+                    if !rec.rejected_spikes.is_empty() {
+                        println!("\n  Avoided high-headline traps:");
+                        for r in &rec.rejected_spikes {
+                            println!(
+                                "    - {:24} {:6.1}% ({})",
+                                r.symbol, r.latest_net_apr_pct, r.reason
+                            );
+                        }
                     }
                     if !per_nft_allocations.is_empty() {
                         println!(
