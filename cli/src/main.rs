@@ -20,10 +20,10 @@ use aero_autovoter_indexer::calibration::{
 use aero_autovoter_indexer::rpc::{RpcPool, resolve_rpc_pool};
 use aero_autovoter_indexer::store::LocalFileSnapshotStore;
 use aero_autovoter_indexer::sync::{
-    discover_40a_saero_token_ids, discover_v3_gauges, discover_wallet_saero_nfts,
-    fetch_live_gauge_votes, fetch_live_nft_state, fetch_v3_incentive_programs, load_v3_gauges,
-    sync_40a_v3_voter_day, sync_autopilot_v3_voter_day, sync_v3_market_day,
-    sync_v3_market_day_adaptive,
+    INCENTIVE_CACHE_TTL_SECS, discover_40a_saero_token_ids, discover_v3_gauges,
+    discover_wallet_saero_nfts, fetch_live_gauge_votes, fetch_live_nft_state,
+    load_or_fetch_v3_incentive_programs, load_v3_gauges, sync_40a_v3_voter_day,
+    sync_autopilot_v3_voter_day, sync_v3_market_day, sync_v3_market_day_adaptive,
 };
 use clap::{Parser, Subcommand};
 use output::{OutputFormat, OutputFormatArgs, format_structured};
@@ -235,7 +235,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let day = UtcDay::parse_iso(&date)?;
             let rpc = RpcPool::new(resolve_rpc_pool())?;
             let gauges = load_v3_gauges(&cli.data_dir)?;
-            let incentives = fetch_v3_incentive_programs(&rpc, &gauges).await?;
+            let incentives = load_or_fetch_v3_incentive_programs(
+                &rpc,
+                &cli.data_dir,
+                &gauges,
+                INCENTIVE_CACHE_TTL_SECS,
+            )
+            .await?;
             let snaps =
                 sync_v3_market_day_adaptive(&rpc, &mut store, &gauges, &incentives, day, adaptive)
                     .await?;
@@ -342,7 +348,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
             let _ = io::stdout().flush();
 
-            let incentives = fetch_v3_incentive_programs(&rpc, &gauges).await?;
+            let incentives = load_or_fetch_v3_incentive_programs(
+                &rpc,
+                &cli.data_dir,
+                &gauges,
+                INCENTIVE_CACHE_TTL_SECS,
+            )
+            .await?;
             println!(
                 "Loaded {} on-chain V3 bribe incentive programs.",
                 incentives.len()
@@ -512,7 +524,13 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
             let _ = io::stdout().flush();
 
-            let incentives = fetch_v3_incentive_programs(&rpc, &gauges).await?;
+            let incentives = load_or_fetch_v3_incentive_programs(
+                &rpc,
+                &cli.data_dir,
+                &gauges,
+                INCENTIVE_CACHE_TTL_SECS,
+            )
+            .await?;
             println!(
                 "Loaded {} on-chain V3 bribe incentive programs.",
                 incentives.len()

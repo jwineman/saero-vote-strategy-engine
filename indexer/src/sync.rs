@@ -318,8 +318,11 @@ pub fn load_v3_gauges(data_dir: &Path) -> Result<Vec<V3GaugeEntry>, SyncError> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
+/// Default TTL (`15 min`) for the on-disk V3 incentive program cache (`registry/v3_incentives.json`).
+pub const INCENTIVE_CACHE_TTL_SECS: i64 = 15 * 60;
+
 /// Immutable on-chain V3 bribe stream from `VotingRewardsManager.incentive(i)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct V3IncentiveProgram {
     pub pool_id: PoolId,
     pub token: TokenId,
@@ -328,6 +331,69 @@ pub struct V3IncentiveProgram {
     pub amount_scaled: f64,
     pub start_ts: i64,
     pub end_ts: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CachedIncentives {
+    fetched_at_ts: i64,
+    gauge_count: usize,
+    programs: Vec<V3IncentiveProgram>,
+}
+
+fn load_cached_incentives(
+    data_dir: &Path,
+    expected_gauges: usize,
+    now_ts: i64,
+    max_age_secs: i64,
+) -> Option<Vec<V3IncentiveProgram>> {
+    if max_age_secs <= 0 {
+        return None;
+    }
+    let path = data_dir.join("registry").join("v3_incentives.json");
+    let raw = fs::read(&path).ok()?;
+    let cached: CachedIncentives = serde_json::from_slice(&raw).ok()?;
+    let age = now_ts.saturating_sub(cached.fetched_at_ts);
+    if cached.gauge_count == expected_gauges && age <= max_age_secs {
+        Some(cached.programs)
+    } else {
+        None
+    }
+}
+
+fn save_cached_incentives(
+    data_dir: &Path,
+    gauge_count: usize,
+    now_ts: i64,
+    programs: &[V3IncentiveProgram],
+) -> Result<(), SyncError> {
+    let path = data_dir.join("registry").join("v3_incentives.json");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = CachedIncentives {
+        fetched_at_ts: now_ts,
+        gauge_count,
+        programs: programs.to_vec(),
+    };
+    fs::write(&path, serde_json::to_vec(&payload)?)?;
+    Ok(())
+}
+
+/// Loads `registry/v3_incentives.json` when fresh (`<= max_age_secs`) and matching `gauges.len()`,
+/// otherwise fetches live incentive programs from RPC and refreshes the cache.
+pub async fn load_or_fetch_v3_incentive_programs(
+    rpc: &RpcPool,
+    data_dir: &Path,
+    gauges: &[V3GaugeEntry],
+    max_age_secs: i64,
+) -> Result<Vec<V3IncentiveProgram>, SyncError> {
+    let now_ts = now_unix_secs();
+    if let Some(programs) = load_cached_incentives(data_dir, gauges.len(), now_ts, max_age_secs) {
+        return Ok(programs);
+    }
+    let programs = fetch_v3_incentive_programs(rpc, gauges).await?;
+    let _ = save_cached_incentives(data_dir, gauges.len(), now_ts, &programs);
+    Ok(programs)
 }
 
 /// Fetches all immutable V3 `IncentiveProgram` records across the discovered gauges.
@@ -1703,5 +1769,34 @@ mod tests {
             }
             assert!(!nfts.is_empty(), "expected at least one NFT for test wallet");
         });
+    }
+
+    #[test]
+    fn incentive_cache_validates_ttl_and_gauge_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "aero_inc_cache_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let prog = V3IncentiveProgram {
+            pool_id: PoolId::parse("0x1111111111111111111111111111111111111111").unwrap(),
+            token: TokenId::parse("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap(),
+            symbol: "USDC".to_string(),
+            decimals: 6,
+            amount_scaled: 123.45,
+            start_ts: 1_790_000_000,
+            end_ts: 1_790_600_000,
+        };
+        save_cached_incentives(&dir, 304, 1_000, std::slice::from_ref(&prog)).unwrap();
+
+        assert_eq!(
+            load_cached_incentives(&dir, 304, 1_500, 900),
+            Some(vec![prog])
+        );
+        assert_eq!(load_cached_incentives(&dir, 304, 2_000, 900), None);
+        assert_eq!(load_cached_incentives(&dir, 305, 1_100, 900), None);
+        assert_eq!(load_cached_incentives(&dir, 304, 1_000, 0), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

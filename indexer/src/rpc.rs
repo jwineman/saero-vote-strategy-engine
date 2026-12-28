@@ -7,14 +7,19 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 pub const DEFAULT_BASE_RPC: &str = "https://mainnet.base.org";
 pub const FALLBACK_DRPC: &str = "https://base.drpc.org";
 const DEFAULT_BATCH_SIZE: usize = 20;
 const DRPC_FREE_MAX_BATCH: usize = 3;
+const MAX_CONCURRENT_CHUNKS_PER_RPC: usize = 3;
+const MAX_CONCURRENT_CHUNKS_CAP: usize = 9;
 
 fn endpoint_max_batch(url: &str) -> usize {
     if url.contains("drpc.org") {
@@ -98,11 +103,12 @@ pub fn resolve_rpc_pool() -> Vec<String> {
     urls
 }
 
-/// Round-robin multi-RPC client with automatic per-chunk failover.
+/// Round-robin multi-RPC client with bounded parallel batching and automatic per-chunk failover.
+#[derive(Clone)]
 pub struct RpcPool {
     http: Client,
-    urls: Vec<String>,
-    rr_idx: AtomicUsize,
+    urls: Arc<Vec<String>>,
+    rr_idx: Arc<AtomicUsize>,
 }
 
 impl RpcPool {
@@ -118,8 +124,8 @@ impl RpcPool {
         };
         Ok(Self {
             http,
-            urls,
-            rr_idx: AtomicUsize::new(0),
+            urls: Arc::new(urls),
+            rr_idx: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -168,12 +174,16 @@ impl RpcPool {
     }
 
     /// Executes batched `eth_call`s at an explicit historical `block_tag` (`0x...`),
-    /// round-robining chunks across all endpoints in the pool.
+    /// dispatching chunks in bounded parallel across all batch-capable endpoints in the pool
+    /// while preserving exact input ordering.
     pub async fn eth_call_batch<S: AsRef<str>>(
         &self,
         calls: &[(S, String)],
         block_tag: &str,
     ) -> Result<Vec<Option<String>>, RpcError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
         let chunk_size = self
             .urls
             .iter()
@@ -182,74 +192,109 @@ impl RpcPool {
             .unwrap_or(DEFAULT_BATCH_SIZE)
             .min(DEFAULT_BATCH_SIZE)
             .max(1);
-        let inter_chunk_ms = if self.urls.len() > 1 { 60 } else { 200 };
-        let mut out = vec![None; calls.len()];
+        let batch_capable = self
+            .urls
+            .iter()
+            .filter(|u| endpoint_max_batch(u) >= chunk_size)
+            .count()
+            .max(1);
+        let concurrency =
+            (batch_capable * MAX_CONCURRENT_CHUNKS_PER_RPC).clamp(1, MAX_CONCURRENT_CHUNKS_CAP);
+        let sem = Arc::new(Semaphore::new(concurrency));
+        let mut join_set = JoinSet::new();
 
         for (start, chunk) in calls.chunks(chunk_size).enumerate() {
             let base_id = start * chunk_size;
-            let mut pending: Vec<usize> = (0..chunk.len()).collect();
+            let owned_chunk: Vec<(String, String)> = chunk
+                .iter()
+                .map(|(to, data)| (to.as_ref().to_string(), data.clone()))
+                .collect();
+            let pool = self.clone();
+            let tag = block_tag.to_string();
+            let sem_clone = Arc::clone(&sem);
 
-            for attempt in 0..6 {
-                if pending.is_empty() {
-                    break;
-                }
-                let url = self.next_batch_url(pending.len());
-                let payload: Vec<Value> = pending
-                    .iter()
-                    .map(|&idx| {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": base_id + idx,
-                            "method": "eth_call",
-                            "params": [{"to": chunk[idx].0.as_ref(), "data": chunk[idx].1}, block_tag],
+            join_set.spawn(async move {
+                let _permit = sem_clone
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| RpcError::Exhausted("semaphore closed".to_string()))?;
+                let mut chunk_out = vec![None; owned_chunk.len()];
+                let mut pending: Vec<usize> = (0..owned_chunk.len()).collect();
+
+                for attempt in 0..6 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let url = pool.next_batch_url(pending.len());
+                    let payload: Vec<Value> = pending
+                        .iter()
+                        .map(|&idx| {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": base_id + idx,
+                                "method": "eth_call",
+                                "params": [{"to": owned_chunk[idx].0, "data": owned_chunk[idx].1}, tag],
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
 
-                let mut next_pending = Vec::new();
-                match self.http.post(url).json(&payload).send().await {
-                    Ok(resp) => match resp.json::<Value>().await {
-                        Ok(Value::Array(items)) => {
-                            let mut by_id: HashMap<usize, Value> = HashMap::new();
-                            for item in items {
-                                if let Some(id) = item.get("id").and_then(Value::as_u64) {
-                                    by_id.insert(id as usize, item);
+                    let mut next_pending = Vec::new();
+                    match pool.http.post(url).json(&payload).send().await {
+                        Ok(resp) => match resp.json::<Value>().await {
+                            Ok(Value::Array(items)) => {
+                                let mut by_id: HashMap<usize, Value> = HashMap::new();
+                                for item in items {
+                                    if let Some(id) = item.get("id").and_then(Value::as_u64) {
+                                        by_id.insert(id as usize, item);
+                                    }
+                                }
+                                for idx in pending {
+                                    match by_id.get(&(base_id + idx)) {
+                                        Some(it)
+                                            if it
+                                                .get("result")
+                                                .and_then(Value::as_str)
+                                                .is_some() =>
+                                        {
+                                            chunk_out[idx] = it
+                                                .get("result")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string);
+                                        }
+                                        Some(it)
+                                            if it
+                                                .get("error")
+                                                .and_then(|e| e.get("code"))
+                                                .and_then(Value::as_i64)
+                                                == Some(3) =>
+                                        {
+                                            // Execution revert: do not retry.
+                                            chunk_out[idx] = None;
+                                        }
+                                        _ => next_pending.push(idx),
+                                    }
                                 }
                             }
-                            for idx in pending {
-                                match by_id.get(&(base_id + idx)) {
-                                    Some(it)
-                                        if it.get("result").and_then(Value::as_str).is_some() =>
-                                    {
-                                        out[base_id + idx] = it
-                                            .get("result")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string);
-                                    }
-                                    Some(it)
-                                        if it
-                                            .get("error")
-                                            .and_then(|e| e.get("code"))
-                                            .and_then(Value::as_i64)
-                                            == Some(3) =>
-                                    {
-                                        // Execution revert: do not retry.
-                                        out[base_id + idx] = None;
-                                    }
-                                    _ => next_pending.push(idx),
-                                }
-                            }
-                        }
-                        _ => next_pending = pending,
-                    },
-                    Err(_) => next_pending = pending,
+                            _ => next_pending = pending,
+                        },
+                        Err(_) => next_pending = pending,
+                    }
+                    pending = next_pending;
+                    if !pending.is_empty() {
+                        sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+                    }
                 }
-                pending = next_pending;
-                if !pending.is_empty() {
-                    sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
-                }
+                Ok::<(usize, Vec<Option<String>>), RpcError>((base_id, chunk_out))
+            });
+        }
+
+        let mut out = vec![None; calls.len()];
+        while let Some(res) = join_set.join_next().await {
+            let (base_id, chunk_out) =
+                res.map_err(|e| RpcError::Exhausted(format!("batch task failed: {e}")))??;
+            for (idx, val) in chunk_out.into_iter().enumerate() {
+                out[base_id + idx] = val;
             }
-            sleep(Duration::from_millis(inter_chunk_ms)).await;
         }
         Ok(out)
     }
