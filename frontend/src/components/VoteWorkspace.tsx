@@ -63,7 +63,7 @@ export function VoteWorkspace() {
   const [nftQuery, setNftQuery] = useState('');
   const [nftSort, setNftSort] = useState<'power' | 'unlocked' | 'id'>('power');
   const [hideZeroPower, setHideZeroPower] = useState(true);
-  const [lockDays, setLockDays] = useState<3 | 4>(3);
+  const [lockDays, setLockDays] = useState<2 | 3 | 4>(2);
   const activeTopN =
     activeStrategy.kind === 'water_fill_persistent'
       ? 3
@@ -346,15 +346,17 @@ export function VoteWorkspace() {
               )}
               <div className="flex items-center gap-1 text-xs text-slate-400">
                 <span className="mr-0.5">Hold:</span>
-                {([3, 4] as const).map((d) => (
+                {([2, 3, 4] as const).map((d) => (
                   <button
                     key={d}
                     type="button"
                     onClick={() => setLockDays(d)}
                     title={
-                      d === 3
-                        ? '72h standard cooldown (or Fri–Sun weekend leg)'
-                        : '96h Mon–Thu Wall-Street weekday leg'
+                      d === 2
+                        ? '~47h Allocation Cooldown (2 UTC days on daily grid)'
+                        : d === 3
+                          ? '72h hold (e.g., Fri–Sun weekend leg)'
+                          : '96h hold (e.g., Mon–Thu Wall-Street weekday leg)'
                     }
                     className={`rounded border px-2 py-1 font-mono text-xs transition ${
                       lockDays === d
@@ -362,7 +364,7 @@ export function VoteWorkspace() {
                         : 'border-white/10 bg-[#0B0D10] text-slate-400 hover:text-white'
                     }`}
                   >
-                    {d === 3 ? '72h' : '96h'}
+                    {d === 2 ? '47h' : d === 3 ? '72h' : '96h'}
                   </button>
                 ))}
               </div>

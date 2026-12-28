@@ -19,6 +19,8 @@ import {
 } from '../engine/filters';
 import { wasmEngineClient } from '../engine/wasmEngineClient';
 import {
+  DEFAULT_COOLDOWN_HOURS,
+  DEFAULT_LOCK_DAYS,
   DEFAULT_STAKE_AERO,
   DEFAULT_STRATEGY,
   formatCompetitorLabel,
@@ -86,7 +88,7 @@ const DEFAULT_COMPETITORS: CompetitorSpec[] = [
     label: '',
     policy: DEFAULT_STRATEGY,
     tranches: 1,
-    cooldown_hours: 72,
+    cooldown_hours: DEFAULT_COOLDOWN_HOURS,
     compounding: 'payout_usdc',
     protocol_fee: 0,
   }),
@@ -484,8 +486,8 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
       primary &&
       (primary.policy.kind === 'default_strategy' ||
         primary.policy.kind === 'water_fill_persistent')
-        ? (primary.policy.lock_days ?? 3)
-        : 3;
+        ? (primary.policy.lock_days ?? DEFAULT_LOCK_DAYS)
+        : DEFAULT_LOCK_DAYS;
 
     wasmEngineClient
       .runLocalBacktest({
@@ -498,7 +500,7 @@ export function BacktestProvider({ children }: { children: ReactNode }) {
             ? 'Wingman WaterFill'
             : 'Wingman',
         tranches: primary?.tranches ?? 1,
-        cooldownHours: primary?.cooldown_hours ?? 72,
+        cooldownHours: primary?.cooldown_hours ?? DEFAULT_COOLDOWN_HOURS,
         compounding: primary?.compounding ?? 'payout_usdc',
         protocolFee: primary?.protocol_fee ?? 0,
         topN,

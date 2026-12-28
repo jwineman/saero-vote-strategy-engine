@@ -7,9 +7,9 @@ use aero_autovoter_core::engine::{
 use aero_autovoter_core::liquidation::LiquidationModel;
 use aero_autovoter_core::market::ProtocolEra;
 use aero_autovoter_core::policy::{
-    DEFAULT_STAKE_AERO, NftStake, StrategySpec, assign_weights_across_nfts,
-    default_waterfill_strategy, forward_lockup_calendar, recommend_weights,
-    recommended_scale_params, weights_to_integer_pct,
+    DEFAULT_COOLDOWN_HOURS, DEFAULT_LOCK_DAYS, DEFAULT_STAKE_AERO, NftStake, StrategySpec,
+    assign_weights_across_nfts, default_waterfill_strategy, forward_lockup_calendar,
+    recommend_weights, recommended_scale_params, weights_to_integer_pct,
 };
 use aero_autovoter_core::ports::SnapshotStore;
 use aero_autovoter_core::types::{Address, Bps, PoolId, UtcDay};
@@ -653,12 +653,12 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             vote_flow_beta: 0.20,
                             vote_flow_7d_inflow_beta: 0.15,
                             calendar_stock_haircut: 0.50,
-                            lock_days: 3,
+                            lock_days: DEFAULT_LOCK_DAYS,
                             min_tvl_usd: 50_000.0,
                             min_votes_aero: 200_000.0,
                         },
                         tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
-                        cooldown_hours: 72,
+                        cooldown_hours: DEFAULT_COOLDOWN_HOURS,
                         compounding: CompoundingMode::PayoutUsdc,
                         protocol_fee: Bps::ZERO,
                     },
@@ -667,7 +667,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         label: format!("Wingman V2 WaterFill ({auto_tranches}T)"),
                         policy: default_waterfill_strategy(),
                         tranches: NonZeroUsize::new(auto_tranches).ok_or("invalid tranches")?,
-                        cooldown_hours: 72,
+                        cooldown_hours: DEFAULT_COOLDOWN_HOURS,
                         compounding: CompoundingMode::PayoutUsdc,
                         protocol_fee: Bps::ZERO,
                     },
@@ -676,7 +676,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         label: "Post-Dilution Yield (Top 4)".to_string(),
                         policy: StrategySpec::PostDilutionYield { top_n: 4 },
                         tranches: NonZeroUsize::new(3).ok_or("invalid tranches")?,
-                        cooldown_hours: 72,
+                        cooldown_hours: DEFAULT_COOLDOWN_HOURS,
                         compounding: CompoundingMode::PayoutUsdc,
                         protocol_fee: Bps::ZERO,
                     },
@@ -850,7 +850,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             let stake_usd = resolved_stake * latest.aero_price_usd;
             let (auto_top_n, recommended_tranches) = recommended_scale_params(resolved_stake);
             let chosen_top_n = top_n.unwrap_or(auto_top_n);
-            let (_, weekend_days_ahead) = forward_lockup_calendar(latest.day, 3);
+            let (_, weekend_days_ahead) = forward_lockup_calendar(latest.day, DEFAULT_LOCK_DAYS);
 
             let spec = StrategySpec::DefaultStrategy {
                 top_n: chosen_top_n,
@@ -860,7 +860,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 vote_flow_beta,
                 vote_flow_7d_inflow_beta: 0.15,
                 calendar_stock_haircut: 0.50,
-                lock_days: 3,
+                lock_days: DEFAULT_LOCK_DAYS,
                 min_tvl_usd: 50_000.0,
                 min_votes_aero: 200_000.0,
             };
@@ -958,13 +958,15 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     );
                     println!(
-                        "  Combined Voting Power: {:.2} sAERO (~${:.0} @ ${:.4}/AERO) | Top-{} | Rec. Tranches: {} (72h cooldown; {}/3d weekend ahead)",
+                        "  Combined Voting Power: {:.2} sAERO (~${:.0} @ ${:.4}/AERO) | Top-{} | Rec. Tranches: {} (~{}h cooldown; {}/{}d weekend ahead)",
                         resolved_stake,
                         stake_usd,
                         latest.aero_price_usd,
                         chosen_top_n,
                         recommended_tranches,
-                        weekend_days_ahead
+                        DEFAULT_COOLDOWN_HOURS,
+                        weekend_days_ahead,
+                        DEFAULT_LOCK_DAYS
                     );
                     println!(
                         "  {:24} | {:>7} | {:>12} | {:>11} | {:>10} | {}",
