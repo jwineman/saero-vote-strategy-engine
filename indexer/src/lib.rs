@@ -5,3 +5,4 @@ pub mod pricing;
 pub mod rpc;
 pub mod store;
 pub mod sync;
+pub mod sync_v2;

@@ -26,6 +26,10 @@ use aero_autovoter_indexer::sync::{
     load_or_fetch_v3_incentive_programs, load_v3_gauges, sync_40a_v3_voter_day,
     sync_autopilot_v3_voter_day, sync_v3_market_day, sync_v3_market_day_adaptive,
 };
+use aero_autovoter_indexer::sync_v2::{
+    DEFAULT_V2_DISCOVERY_MIN_VOTES, V2EpochCache, discover_v2_gauges, fetch_v2_epoch_cache,
+    load_v2_gauges, sync_v2_market_day, v2_epoch_start,
+};
 use clap::{Parser, Subcommand};
 use output::{OutputFormat, OutputFormatArgs, format_structured};
 use serde::Serialize;
@@ -61,6 +65,27 @@ enum Commands {
     DiscoverGauges {
         #[arg(long, default_value_t = 0.0)]
         min_votes: f64,
+    },
+    /// Discover legacy Aerodrome V2 gauges across start/mid/end snapshots in registry/v2_gauges.json
+    DiscoverV2Gauges {
+        #[arg(long, default_value = "2026-04-20")]
+        from: String,
+        #[arg(long, default_value = "2026-10-20")]
+        to: String,
+        #[arg(long, default_value_t = DEFAULT_V2_DISCOVERY_MIN_VOTES)]
+        min_votes: f64,
+    },
+    /// Index one finalized legacy V2 UTC day into market/v2/ and rebuild compacted_v2.json
+    SyncV2Day {
+        #[arg(long)]
+        date: String,
+    },
+    /// Backfill a range of finalized legacy V2 UTC days (epoch-cached) into compacted_v2.json
+    BackfillV2 {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
     },
     /// Index one finalized V3 UTC day (YYYY-MM-DD) from Base archive RPC into immutable storage
     SyncDay {
@@ -232,6 +257,117 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 "Cached {} V3 gauges in {}/registry/v3_gauges.json.",
                 entries.len(),
                 cli.data_dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::DiscoverV2Gauges {
+            from,
+            to,
+            min_votes,
+        } => {
+            let start = UtcDay::parse_iso(&from)?;
+            let end = UtcDay::parse_iso(&to)?;
+            let rpc = RpcPool::new(resolve_rpc_pool())?;
+            println!(
+                "Discovering legacy Aerodrome V2 gauges across {from}..{to} (min_votes={min_votes:.0})..."
+            );
+            let entries = discover_v2_gauges(&rpc, &cli.data_dir, start, end, min_votes).await?;
+            println!(
+                "Cached {} V2 gauges in {}/registry/v2_gauges.json.",
+                entries.len(),
+                cli.data_dir.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::SyncV2Day { date } => {
+            let day = UtcDay::parse_iso(&date)?;
+            let rpc = RpcPool::new(resolve_rpc_pool())?;
+            let gauges = load_v2_gauges(&cli.data_dir)?;
+            let epoch_start = v2_epoch_start(day.start_ts());
+            let ep_cache = fetch_v2_epoch_cache(&rpc, &gauges, epoch_start).await?;
+            let snap = sync_v2_market_day(&rpc, &mut store, &gauges, &ep_cache, day).await?;
+            store.rebuild_compacted_index_v2()?;
+            let fees_usd: f64 = snap.pools.iter().map(|p| p.fee_stream_usd()).sum();
+            let bribes_usd: f64 = snap
+                .pools
+                .iter()
+                .map(|p| (p.gross_revenue_usd() - p.fee_stream_usd()).max(0.0))
+                .sum();
+            println!(
+                "Synced V2 {} | block={} | pools={} | fees(1/7)=${fees_usd:.2} | bribes(1/7)=${bribes_usd:.2} | AERO=${:.4}",
+                snap.day.to_iso(),
+                snap.block_number,
+                snap.pools.len(),
+                snap.aero_price_usd
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::BackfillV2 { from, to } => {
+            let start = UtcDay::parse_iso(&from)?;
+            let end = UtcDay::parse_iso(&to)?;
+            let mut days: Vec<UtcDay> = Vec::new();
+            let mut d = start;
+            while d <= end {
+                days.push(d);
+                d = d.next_day();
+            }
+            let rpc = RpcPool::new(resolve_rpc_pool())?;
+            let gauges = load_v2_gauges(&cli.data_dir)?;
+            let total_days = days.len();
+            let started_at = Instant::now();
+            let mut cached_epoch: Option<V2EpochCache> = None;
+
+            println!(
+                "Backfill V2 {from}..{to}: {total_days} days across {} V2 gauges & {} RPCs...",
+                gauges.len(),
+                rpc.endpoint_count()
+            );
+            let _ = io::stdout().flush();
+
+            for (idx, cur) in days.into_iter().enumerate() {
+                let day_start = Instant::now();
+                let was_cached = store.get_market_day(ProtocolEra::LegacyV2, cur)?.is_some();
+                let ep_start = v2_epoch_start(cur.start_ts());
+                if !was_cached
+                    && cached_epoch
+                        .as_ref()
+                        .is_none_or(|c| c.epoch_start != ep_start)
+                {
+                    cached_epoch = Some(fetch_v2_epoch_cache(&rpc, &gauges, ep_start).await?);
+                }
+                let snap = if was_cached {
+                    store
+                        .get_market_day(ProtocolEra::LegacyV2, cur)?
+                        .ok_or("cached V2 day disappeared")?
+                } else {
+                    let ep = cached_epoch.as_ref().ok_or("missing V2 epoch cache")?;
+                    sync_v2_market_day(&rpc, &mut store, &gauges, ep, cur).await?
+                };
+                let fees_usd: f64 = snap.pools.iter().map(|p| p.fee_stream_usd()).sum();
+                let bribes_usd: f64 = snap
+                    .pools
+                    .iter()
+                    .map(|p| (p.gross_revenue_usd() - p.fee_stream_usd()).max(0.0))
+                    .sum();
+                let status = if was_cached {
+                    "cached".to_string()
+                } else {
+                    format!("{:.1}s", day_start.elapsed().as_secs_f64())
+                };
+                println!(
+                    "  [{}/{total_days}] V2 {} ({status}) | pools={} | fees=${fees_usd:.0} | bribes(1/7)=${bribes_usd:.0} | AERO=${:.4}",
+                    idx + 1,
+                    snap.day.to_iso(),
+                    snap.pools.len(),
+                    snap.aero_price_usd
+                );
+                let _ = io::stdout().flush();
+            }
+            let compacted = store.rebuild_compacted_index_v2()?;
+            println!(
+                "Backfill V2 complete in {}: {} legacy V2 days indexed in compacted_v2.json.",
+                format_duration_hms(started_at.elapsed().as_secs()),
+                compacted.market_days.len()
             );
             Ok(ExitCode::SUCCESS)
         }
