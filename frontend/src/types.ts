@@ -45,6 +45,7 @@ export type CompetitorSpec =
       cooldown_hours: number;
       compounding: CompoundingMode;
       protocol_fee: number;
+      hold_if_unchanged?: boolean;
     }
   | {
       kind: 'observed';
@@ -85,6 +86,8 @@ export interface CompetitorMetrics {
   final_aero_balance: number;
   apr_volatility_pct: number;
   days_evaluated: number;
+  rotations?: number;
+  holds?: number;
 }
 
 export interface CompetitorResult {

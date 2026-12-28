@@ -115,6 +115,9 @@ enum Commands {
         /// Allocation Cooldown in hours (defaults to protocol ~47h)
         #[arg(long, default_value_t = DEFAULT_COOLDOWN_HOURS)]
         cooldown_hours: u32,
+        /// Keep unlocked tranches out of cooldown when target weights are unchanged
+        #[arg(long, default_value_t = false)]
+        hold_if_unchanged: bool,
         /// Fixed-term sAERO remaining lock days at start (omitted = Perpetual 1:1 stake)
         #[arg(long)]
         fixed_term_days: Option<f64>,
@@ -752,6 +755,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             initial_aero,
             gross,
             cooldown_hours,
+            hold_if_unchanged,
             fixed_term_days,
             start_day,
             end_day,
@@ -826,6 +830,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             cooldown_hours: cd_hours,
                             compounding: CompoundingMode::PayoutUsdc,
                             protocol_fee: Bps::ZERO,
+                            hold_if_unchanged,
                         },
                         CompetitorSpec::Simulated {
                             id: "wingman_v2_waterfill".to_string(),
@@ -848,6 +853,7 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                             cooldown_hours: cd_hours,
                             compounding: CompoundingMode::PayoutUsdc,
                             protocol_fee: Bps::ZERO,
+                            hold_if_unchanged,
                         },
                         CompetitorSpec::Observed {
                             id: "forty_acres".to_string(),

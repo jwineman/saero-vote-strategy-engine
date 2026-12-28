@@ -614,6 +614,7 @@ mod tests {
                 cooldown_hours: aero_autovoter_core::policy::DEFAULT_COOLDOWN_HOURS,
                 compounding: CompoundingMode::PayoutUsdc,
                 protocol_fee: Bps::ZERO,
+                hold_if_unchanged: false,
             }],
         };
         let bt_resp = app
