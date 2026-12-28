@@ -56,6 +56,8 @@ pub struct FilterPool {
     pub weekday_aprs_10d: Vec<f64>,
     pub vote_ratio_3d: Option<f64>,
     pub vote_ratio_7d: Option<f64>,
+    pub fee_to_tvl_1d: f64,
+    pub fee_accel_1d_7d: Option<f64>,
     pub forty_acres_share: f64,
     pub autopilot_share: f64,
 }
@@ -118,6 +120,20 @@ pub struct BacktestApiResponse {
 
 const fn default_true() -> bool {
     true
+}
+
+fn median_f64(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(f64::total_cmp);
+    let mid = s.len() / 2;
+    Some(if s.len() % 2 == 1 {
+        s[mid]
+    } else {
+        0.5 * (s[mid - 1] + s[mid])
+    })
 }
 
 /// Computes strictly prior (`<= latest.day`) pool features for the JS Filter pipeline using
@@ -235,6 +251,30 @@ pub fn build_filter_day_payload(
                 .filter(|r| matches!(r.source, RewardSource::BribeIncentive))
                 .map(aero_autovoter_core::market::TokenReward::gross_usd)
                 .sum();
+            let fee_to_tvl_1d = if p.tvl_usd > 0.0 {
+                fee_usd / p.tvl_usd
+            } else {
+                0.0
+            };
+            let fees_7d: Vec<f64> = window_7d
+                .iter()
+                .filter_map(|day| {
+                    day.pools.iter().find(|c| c.pool_id == p.pool_id).map(|c| {
+                        c.rewards
+                            .iter()
+                            .filter(|r| r.source.is_fee_stream())
+                            .map(aero_autovoter_core::market::TokenReward::gross_usd)
+                            .sum::<f64>()
+                    })
+                })
+                .collect();
+            let fee_accel_1d_7d = median_f64(&fees_7d).and_then(|med_fee| {
+                if med_fee > 1.0 {
+                    Some(fee_usd / med_fee)
+                } else {
+                    None
+                }
+            });
 
             let vote_ratio_3d = votes_3d_ago.get(&p.pool_id).and_then(|&old| {
                 if old > 0.0 {
@@ -270,6 +310,8 @@ pub fn build_filter_day_payload(
                 weekday_aprs_10d,
                 vote_ratio_3d,
                 vote_ratio_7d,
+                fee_to_tvl_1d,
+                fee_accel_1d_7d,
                 forty_acres_share,
                 autopilot_share,
             }
@@ -695,18 +737,11 @@ mod tests {
     use super::*;
     use aero_autovoter_core::market::{ProtocolEra, SCHEMA_VERSION, TokenReward};
 
-    fn median(vals: &[f64]) -> f64 {
+    fn mean(vals: &[f64]) -> f64 {
         if vals.is_empty() {
             return 0.0;
         }
-        let mut s = vals.to_vec();
-        s.sort_by(f64::total_cmp);
-        let mid = s.len() / 2;
-        if s.len() % 2 == 1 {
-            s[mid]
-        } else {
-            0.5 * (s[mid - 1] + s[mid])
-        }
+        vals.iter().sum::<f64>() / (vals.len() as f64)
     }
 
     fn stdev(vals: &[f64]) -> f64 {
@@ -840,10 +875,10 @@ mod tests {
                     }
                     let capped_wd: Vec<f64> =
                         p.weekday_aprs_10d.iter().map(|a| a.min(40.0)).collect();
-                    let (base_med, base_sd) = if p.is_tokenized_stock && capped_wd.len() >= 3 {
-                        (median(&capped_wd), stdev(&capped_wd))
+                    let (base_mean, base_sd) = if p.is_tokenized_stock && capped_wd.len() >= 3 {
+                        (mean(&capped_wd), stdev(&capped_wd))
                     } else {
-                        (median(&capped7), stdev(&capped7))
+                        (mean(&capped7), stdev(&capped7))
                     };
                     let cal_mult = if p.is_tokenized_stock {
                         (ctx.weekdays_ahead as f64 + (ctx.weekend_days_ahead as f64) * 0.5)
@@ -851,7 +886,12 @@ mod tests {
                     } else {
                         1.0
                     };
-                    let mut score = base_med * cal_mult - 0.25 * base_sd;
+                    let cv = if base_mean > 0.0 {
+                        base_sd / base_mean
+                    } else {
+                        0.0
+                    };
+                    let mut score = base_mean * cal_mult * (1.0 - 0.25 * cv).max(0.0);
                     if let Some(r3) = p.vote_ratio_3d {
                         score *= (-0.20 * r3.clamp(0.25, 4.0).ln()).exp();
                     }

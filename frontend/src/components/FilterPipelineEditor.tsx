@@ -39,7 +39,7 @@ interface FilterPipelineEditorProps {
 const API_CHEATSHEET = `pool: { poolId, symbol, kind, feeTierBps, tvlUsd, totalVotesAero,
         isCapped, isTokenizedStock, feeUsd, bribeUsd, latestNetAprPct,
         aprs7d, weekdayAprs10d, voteRatio3d, voteRatio7d,
-        fortyAcresShare, autopilotShare }
+        feeToTvl1d, feeAccel1d7d, fortyAcresShare, autopilotShare }
 ctx:  { asOfDay, aeroPriceUsd, stakeAero, stakeUsd, topN, lockDays,
         weekdaysAhead, weekendDaysAhead, isEnabled(id),
         median(xs), mean(xs), stdev(xs), clamp(x, lo, hi),

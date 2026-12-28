@@ -1,15 +1,6 @@
 export type CompoundingMode = 'payout_usdc' | 'compound_aero';
 
 export type StrategySpec =
-  | { kind: 'trailing_apr'; top_n: number }
-  | { kind: 'post_dilution_yield'; top_n: number }
-  | {
-      kind: 'persistent_organic_fee';
-      top_n: number;
-      lookback_days: number;
-      filter_spikes: boolean;
-    }
-  | { kind: 'low_beta_core'; top_n: number; min_tvl_usd: number }
   | {
       kind: 'default_strategy';
       top_n: number;
@@ -329,27 +320,10 @@ export function formatCompetitorLabel(spec: CompetitorSpec): string {
     return `${base} (${extras.join(', ')})`;
   }
 
-  let policyLabel: string;
   switch (spec.policy.kind) {
-    case 'post_dilution_yield':
-      policyLabel = `Post-Dilution Top ${spec.policy.top_n}`;
-      break;
-    case 'trailing_apr':
-      policyLabel = `Trailing APR Top ${spec.policy.top_n}`;
-      break;
-    case 'persistent_organic_fee':
-      policyLabel = `Organic Fee Top ${spec.policy.top_n} ${spec.policy.lookback_days}d${spec.policy.filter_spikes ? ' Filtered' : ''}`;
-      break;
-    case 'low_beta_core':
-      policyLabel = `Low-Beta Core Top ${spec.policy.top_n} ${formatCompactUsd(spec.policy.min_tvl_usd)}+`;
-      break;
     case 'default_strategy':
       return 'Wingman';
     case 'water_fill_persistent':
       return 'Wingman WaterFill';
   }
-
-  const cadence = `${spec.tranches}T/${spec.cooldown_hours}h`;
-  const details = [mode, fee].filter((x): x is string => x !== null).join(', ');
-  return `${policyLabel} ${cadence} (${details})`;
 }

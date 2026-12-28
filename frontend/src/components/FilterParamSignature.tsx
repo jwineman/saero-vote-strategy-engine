@@ -44,6 +44,8 @@ const PARAM_DOCS: Record<SignatureParamKey, ParamDocSpec> = {
       { name: 'weekdayAprs10d', type: 'number[]', desc: 'Mon–Fri Net APRs (%) over last 10 calendar days' },
       { name: 'voteRatio3d', type: 'number | null', desc: 'votes[t-1] / votes[t-4] (>1 = 3d inflow)' },
       { name: 'voteRatio7d', type: 'number | null', desc: 'votes[t-1] / votes[t-8] (>1 = 7d inflow)' },
+      { name: 'feeToTvl1d', type: 'number', desc: 'feeUsd / tvlUsd (daily capital turnover & dynamic-fee velocity)' },
+      { name: 'feeAccel1d7d', type: 'number | null', desc: 'feeUsd / median_7d_feeUsd (>1 = fee acceleration)' },
       { name: 'fortyAcresShare', type: 'number', desc: '40acres share of pool votes (0..1)' },
       { name: 'autopilotShare', type: 'number', desc: 'Aero Autopilot share of pool votes (0..1)' },
     ],
