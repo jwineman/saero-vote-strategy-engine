@@ -68,38 +68,38 @@ return pool.tvlUsd >= minTvlUsd && pool.totalVotesAero >= minVotesAero;`,
   },
   {
     id: 'spike_capped_median',
-    name: '7-Day Spike-Capped Median (40%)',
+    name: '7-Day Spike-Capped Mean (40%)',
     description:
-      'Caps daily Net APR at 40% and takes the 7-day median so 1-day spikes and Q5 bubbles cannot trap votes.',
+      'Caps daily Net APR at 40% and takes the 7-day mean — stronger next-47h predictor and lower volatility than median.',
     kind: 'score',
     enabled: true,
     builtIn: true,
     code: `// Config — tweak these numbers to test different combos
-const maxDailyAprPct = 40; // Cap each day's Net APR at 40% before taking the median
+const maxDailyAprPct = 40; // Cap each day's Net APR at 40% before taking the mean
 
 if (pool.aprs7d.length === 0) return 0;
 const cappedDays = pool.aprs7d.map((apr) => Math.min(apr, maxDailyAprPct));
-return ctx.median(cappedDays);`,
+return ctx.mean(cappedDays);`,
   },
   {
     id: 'wall_street_calendar',
     name: 'Wall-Street Equity Calendar',
     description:
-      'Scores tokenized US-stock pools (*c) on Mon–Fri medians and trims them entering Sat/Sun lockups.',
+      'Scores tokenized US-stock pools (*c) on Mon–Fri means and trims them entering Sat/Sun lockups.',
     kind: 'score',
     enabled: true,
     builtIn: true,
     code: `// Config — tweak these numbers to test different combos
 const weekendHaircut = 0.5; // Trim tokenized stock (*c) scores by 50% on Sat/Sun days
-const minWeekdaySamples = 3; // Require at least 3 trailing Mon–Fri days for the weekday median
-const dailyAprCapPct = 40; // Daily APR cap when the 7-Day Median filter is active
+const minWeekdaySamples = 3; // Require at least 3 trailing Mon–Fri days for the weekday mean
+const dailyAprCapPct = 40; // Daily APR cap when the 7-Day Mean filter is active
 
 if (!pool.isTokenizedStock) return score;
 
 const cap = ctx.isEnabled('spike_capped_median') ? dailyAprCapPct : Infinity;
 const weekdayAprs = pool.weekdayAprs10d.map((apr) => Math.min(apr, cap));
 const baseScore =
-  weekdayAprs.length >= minWeekdaySamples ? ctx.median(weekdayAprs) : score;
+  weekdayAprs.length >= minWeekdaySamples ? ctx.mean(weekdayAprs) : score;
 
 const weekendWeight = 1 - weekendHaircut;
 const calendarMultiplier =
@@ -109,15 +109,15 @@ return baseScore * calendarMultiplier;`,
   },
   {
     id: 'volatility_penalty',
-    name: 'Volatility Penalty',
+    name: 'Volatility Penalty (CV)',
     description:
-      'Subtracts 0.25x APR standard deviation from each pool score, cutting daily swings roughly in half.',
+      'Applies a scale-free coefficient-of-variation penalty (stdev / mean) instead of raw stdev.',
     kind: 'score',
     enabled: true,
     builtIn: true,
     code: `// Config — tweak these numbers to test different combos
-const volatilityPenaltyWeight = 0.25; // Subtract 0.25x APR standard deviation from the score
-const dailyAprCapPct = 40; // Daily APR cap when the 7-Day Median filter is active
+const volatilityPenaltyWeight = 0.25; // Multiply score by max(0, 1 - weight * (stdev / mean))
+const dailyAprCapPct = 40; // Daily APR cap when the 7-Day Mean filter is active
 
 const cap = ctx.isEnabled('spike_capped_median') ? dailyAprCapPct : Infinity;
 const useWeekdaySeries =
@@ -127,8 +127,10 @@ const useWeekdaySeries =
 
 const rawSeries = useWeekdaySeries ? pool.weekdayAprs10d : pool.aprs7d;
 const cappedSeries = rawSeries.map((apr) => Math.min(apr, cap));
+const avg = ctx.mean(cappedSeries);
+const cv = avg > 0 ? ctx.stdev(cappedSeries) / avg : 0;
 
-return score - volatilityPenaltyWeight * ctx.stdev(cappedSeries);`,
+return score * Math.max(0, 1 - volatilityPenaltyWeight * cv);`,
   },
   {
     id: 'crowding_fade',
@@ -213,6 +215,21 @@ const bribeBonusWeight = 0.1; // Up to +10% bonus for 100%-bribe gauges
 const totalRewardsUsd = Math.max(pool.feeUsd + pool.bribeUsd, 1);
 const bribeShare = pool.bribeUsd / totalRewardsUsd;
 return score * (1 + bribeBonusWeight * bribeShare);`,
+  },
+  {
+    label: 'Score: Fee Velocity & Acceleration Tilt',
+    kind: 'score',
+    name: 'Fee Velocity Tilt',
+    description: 'Mildly boosts Slipstream V3 pools with elevated fee-to-TVL velocity and 1d/7d fee acceleration.',
+    code: `// Config — tweak these numbers to test different combos
+const velocityWeight = 0.05; // Bonus for elevated 1d fee / TVL velocity
+const accelWeight = 0.05; // Bonus when 1d fees exceed trailing 7d median
+const maxAccel = 3.0; // Cap acceleration ratio to avoid single-day spike chasing
+
+const accel = pool.feeAccel1d7d != null ? ctx.clamp(pool.feeAccel1d7d, 0.5, maxAccel) : 1.0;
+const velBoost = 1 + velocityWeight * Math.min(pool.feeToTvl1d * 100, 2.0);
+const accelBoost = 1 + accelWeight * (accel - 1.0);
+return score * velBoost * accelBoost;`,
   },
   {
     label: 'Score: Mid-Cap Sweet Spot',

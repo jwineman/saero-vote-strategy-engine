@@ -648,10 +648,10 @@ mod tests {
             liquidation: LiquidationModel::default(),
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
-                label: "Post-Dilution Top 4".to_string(),
-                policy: StrategySpec::PostDilutionYield { top_n: 4 },
+                label: "Wingman".to_string(),
+                policy: aero_autovoter_core::policy::default_strategy(),
                 tranches: NonZeroUsize::new(3).unwrap(),
-                cooldown_hours: 72,
+                cooldown_hours: aero_autovoter_core::policy::DEFAULT_COOLDOWN_HOURS,
                 compounding: CompoundingMode::PayoutUsdc,
                 protocol_fee: Bps::ZERO,
             }],

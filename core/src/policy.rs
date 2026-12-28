@@ -1,6 +1,4 @@
-use crate::liquidation::{
-    LiquidationModel, deepest_token_tvl_map, liquidate_reward_to_usdc, liquidate_to_usdc,
-};
+use crate::liquidation::{LiquidationModel, deepest_token_tvl_map, liquidate_reward_to_usdc};
 use crate::market::{FinalizedMarketDay, PoolDayFacts, PoolKind, QuotePoint, RewardSource};
 use crate::types::{PoolId, TokenId, UtcDay};
 use crate::voter::{FinalizedVoterDay, ObservedVoterId};
@@ -193,23 +191,8 @@ pub fn normalize_weights(raw: BTreeMap<PoolId, f64>) -> BTreeMap<PoolId, f64> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StrategySpec {
-    TrailingApr {
-        top_n: usize,
-    },
-    PostDilutionYield {
-        top_n: usize,
-    },
-    PersistentOrganicFee {
-        top_n: usize,
-        lookback_days: usize,
-        filter_spikes: bool,
-    },
-    LowBetaCore {
-        top_n: usize,
-        min_tvl_usd: f64,
-    },
-    /// Wingman V2 Pure: spike-capped multi-day median Net APR minus volatility penalty,
-    /// tokenized-stock forward-lockup calendar adjustment, 3-day vote-flow crowding fade,
+    /// Wingman V2 Pure: spike-capped multi-day mean Net APR with scale-free CV volatility
+    /// penalty, tokenized-stock forward-lockup calendar adjustment, 3-day vote-flow crowding fade,
     /// and 7-day inflow-only crowding guard, equal-weighted across the top `top_n` liquid pools.
     #[serde(alias = "risk_adjusted_persistent")]
     DefaultStrategy {
@@ -250,6 +233,13 @@ pub enum StrategySpec {
         #[serde(default = "default_wf_max_pools")]
         max_pools: usize,
     },
+}
+
+fn mean_f64(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    Some(vals.iter().sum::<f64>() / (vals.len() as f64))
 }
 
 fn median_f64(vals: &mut [f64]) -> Option<f64> {
@@ -392,35 +382,46 @@ fn score_v2_candidates<'a>(
                 && (p.total_votes_aero + slice_votes) > 0.0
         })
         .filter_map(|p| {
-            let mut aprs: Vec<f64> = window
+            let aprs: Vec<f64> = window
                 .iter()
                 .zip(window_tvls)
                 .filter_map(|(day, day_tvls)| compute_day_apr(day, day_tvls, &p.pool_id))
                 .collect();
 
-            let med = median_f64(&mut aprs)?;
+            let avg = mean_f64(&aprs)?;
             let sd = sample_stdev_f64(&aprs);
 
-            let mut score = if stock_haircut > 0.0 && is_tokenized_stock_symbol(&p.symbol) {
-                let mut wd_aprs: Vec<f64> = full_window
-                    .iter()
-                    .zip(&full_tvls)
-                    .filter(|(day, _)| !day.day.is_weekend())
-                    .filter_map(|(day, day_tvls)| compute_day_apr(day, day_tvls, &p.pool_id))
-                    .collect();
-                let (base_med, base_sd) = if wd_aprs.len() >= 3 {
-                    let m = median_f64(&mut wd_aprs).unwrap_or(med);
-                    let s = sample_stdev_f64(&wd_aprs);
-                    (m, s)
+            let (base_mean, base_sd, cal_mult) =
+                if stock_haircut > 0.0 && is_tokenized_stock_symbol(&p.symbol) {
+                    let wd_aprs: Vec<f64> = full_window
+                        .iter()
+                        .zip(&full_tvls)
+                        .filter(|(day, _)| !day.day.is_weekend())
+                        .filter_map(|(day, day_tvls)| compute_day_apr(day, day_tvls, &p.pool_id))
+                        .collect();
+                    let (m, s) = if wd_aprs.len() >= 3 {
+                        (
+                            mean_f64(&wd_aprs).unwrap_or(avg),
+                            sample_stdev_f64(&wd_aprs),
+                        )
+                    } else {
+                        (avg, sd)
+                    };
+                    let mult = (n_wd_ahead as f64 + (n_we_ahead as f64) * (1.0 - stock_haircut))
+                        / (ld as f64);
+                    (m, s, mult)
                 } else {
-                    (med, sd)
+                    (avg, sd, 1.0)
                 };
-                let cal_mult =
-                    (n_wd_ahead as f64 + (n_we_ahead as f64) * (1.0 - stock_haircut)) / (ld as f64);
-                base_med * cal_mult - params.vol_penalty * base_sd
+
+            // Scale-free coefficient-of-variation penalty (stdev / mean) avoids penalizing
+            // high-APR pools solely for larger absolute swings.
+            let cv = if base_mean > 0.0 {
+                base_sd / base_mean
             } else {
-                med - params.vol_penalty * sd
+                0.0
             };
+            let mut score = base_mean * cal_mult * (1.0 - params.vol_penalty * cv).max(0.0);
 
             if params.vote_flow_beta != 0.0
                 && let Some(&old_votes) = votes_3d_ago.get(&p.pool_id)
@@ -553,189 +554,47 @@ pub fn recommend_weights(
         return normalize_weights(raw);
     }
 
-    let token_tvls = deepest_token_tvl_map(&latest.pools);
-    let annual_factor = HOURS_PER_YEAR / latest.duration_hours.max(1.0);
-    let aero_px = latest.aero_price_usd.max(1e-6);
-
-    let (top_n, equal_weight, mut scored): (usize, bool, Vec<(&PoolDayFacts, f64)>) = match *spec {
-        StrategySpec::TrailingApr { top_n } => {
-            let n = top_n.max(1);
-            let slice_votes = stake_aero / (n as f64);
-            let list = latest
-                .pools
-                .iter()
-                .filter(|p| p.total_votes_aero > 0.0)
-                .map(|p| {
-                    let share = slice_votes / p.total_votes_aero;
-                    let net_usd = net_pool_revenue_for_share(
-                        p,
-                        share,
-                        &token_tvls,
-                        &latest.token_quote_curves,
-                        liquidation,
-                    );
-                    let apr = (net_usd / (slice_votes * aero_px)) * annual_factor;
-                    (p, apr)
-                })
-                .collect();
-            (n, false, list)
-        }
-        StrategySpec::PostDilutionYield { top_n } => {
-            let n = top_n.max(1);
-            let slice_votes = stake_aero / (n as f64);
-            let list = latest
-                .pools
-                .iter()
-                .filter(|p| (p.total_votes_aero + slice_votes) > 0.0)
-                .map(|p| {
-                    let share = slice_votes / (p.total_votes_aero + slice_votes);
-                    let net_usd = net_pool_revenue_for_share(
-                        p,
-                        share,
-                        &token_tvls,
-                        &latest.token_quote_curves,
-                        liquidation,
-                    );
-                    let apr = (net_usd / (slice_votes * aero_px)) * annual_factor;
-                    (p, apr)
-                })
-                .collect();
-            (n, false, list)
-        }
-        StrategySpec::PersistentOrganicFee {
-            top_n,
-            lookback_days,
-            filter_spikes,
-        } => {
-            let n = top_n.max(1);
-            let lookback = lookback_days.max(1);
-            let slice_votes = stake_aero / (n as f64);
-            let window = &history[history.len().saturating_sub(lookback)..];
-            let list = latest
-                .pools
-                .iter()
-                .filter(|p| (p.total_votes_aero + slice_votes) > 0.0)
-                .map(|p| {
-                    let mut fee_hist: Vec<f64> = window
-                        .iter()
-                        .filter_map(|day| {
-                            day.pools
-                                .iter()
-                                .find(|cand| cand.pool_id == p.pool_id)
-                                .map(|cand| {
-                                    cand.rewards
-                                        .iter()
-                                        .filter(|r| r.source.is_fee_stream())
-                                        .map(|r| r.gross_usd())
-                                        .sum::<f64>()
-                                })
-                        })
-                        .collect();
-                    let median_fees = median_f64(&mut fee_hist).unwrap_or(0.0);
-                    let latest_fees: f64 = p
-                        .rewards
-                        .iter()
-                        .filter(|r| r.source.is_fee_stream())
-                        .map(|r| r.gross_usd())
-                        .sum();
-                    let effective_fees = if filter_spikes && median_fees > 0.0 {
-                        latest_fees.min(median_fees * 2.0)
-                    } else {
-                        median_fees
-                    };
-                    let bribes: f64 = p
-                        .rewards
-                        .iter()
-                        .filter(|r| !r.source.is_fee_stream())
-                        .map(|r| r.gross_usd())
-                        .sum();
-                    let share = slice_votes / (p.total_votes_aero + slice_votes);
-                    let est_gross = (effective_fees + bribes) * share;
-                    let net_usd =
-                        liquidate_to_usdc(est_gross, p.tvl_usd, p.fee_tier, p.kind, liquidation);
-                    let apr = (net_usd / (slice_votes * aero_px)) * annual_factor;
-                    (p, apr)
-                })
-                .collect();
-            (n, false, list)
-        }
-        StrategySpec::LowBetaCore { top_n, min_tvl_usd } => {
-            let n = top_n.max(1);
-            let slice_votes = stake_aero / (n as f64);
-            let list = latest
-                .pools
-                .iter()
-                .filter(|p| p.tvl_usd >= min_tvl_usd && (p.total_votes_aero + slice_votes) > 0.0)
-                .map(|p| {
-                    let share = slice_votes / (p.total_votes_aero + slice_votes);
-                    let net_usd = net_pool_revenue_for_share(
-                        p,
-                        share,
-                        &token_tvls,
-                        &latest.token_quote_curves,
-                        liquidation,
-                    );
-                    let apr = (net_usd / (slice_votes * aero_px)) * annual_factor;
-                    (p, apr)
-                })
-                .collect();
-            (n, false, list)
-        }
-        StrategySpec::DefaultStrategy {
-            top_n,
-            lookback_days,
-            apr_cap_pct,
-            vol_penalty,
-            vote_flow_beta,
-            vote_flow_7d_inflow_beta,
-            calendar_stock_haircut,
-            lock_days,
-            min_tvl_usd,
-            min_votes_aero,
-        } => {
-            let n = top_n.max(1);
-            let slice_votes = stake_aero / (n as f64);
-            let params = V2ScoreParams {
-                lookback_days,
-                apr_cap_pct,
-                vol_penalty,
-                vote_flow_beta,
-                vote_flow_7d_inflow_beta,
-                calendar_stock_haircut,
-                lock_days,
-                min_tvl_usd,
-                min_votes_aero,
-            };
-            let list = score_v2_candidates(history, slice_votes, &params, liquidation);
-            (n, true, list)
-        }
-        StrategySpec::WaterFillPersistent { .. } => unreachable!("handled above"),
+    let StrategySpec::DefaultStrategy {
+        top_n,
+        lookback_days,
+        apr_cap_pct,
+        vol_penalty,
+        vote_flow_beta,
+        vote_flow_7d_inflow_beta,
+        calendar_stock_haircut,
+        lock_days,
+        min_tvl_usd,
+        min_votes_aero,
+    } = *spec
+    else {
+        unreachable!("WaterFillPersistent handled above");
     };
-
+    let n = top_n.max(1);
+    let slice_votes = stake_aero / (n as f64);
+    let params = V2ScoreParams {
+        lookback_days,
+        apr_cap_pct,
+        vol_penalty,
+        vote_flow_beta,
+        vote_flow_7d_inflow_beta,
+        calendar_stock_haircut,
+        lock_days,
+        min_tvl_usd,
+        min_votes_aero,
+    };
+    let mut scored = score_v2_candidates(history, slice_votes, &params, liquidation);
     scored.retain(|(_, score)| score.is_finite() && *score > 0.0);
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    scored.truncate(top_n);
+    scored.truncate(n);
 
     if scored.is_empty() {
         return BTreeMap::new();
     }
 
-    if equal_weight {
-        let w = 1.0 / (scored.len() as f64);
-        return scored
-            .into_iter()
-            .map(|(pool, _)| (pool.pool_id.clone(), w))
-            .collect();
-    }
-
-    let total_score: f64 = scored.iter().map(|(_, s)| *s).sum();
-    if total_score <= 0.0 {
-        return BTreeMap::new();
-    }
-
+    let w = 1.0 / (scored.len() as f64);
     scored
         .into_iter()
-        .map(|(pool, score)| (pool.pool_id.clone(), score / total_score))
+        .map(|(pool, _)| (pool.pool_id.clone(), w))
         .collect()
 }
 
@@ -1019,7 +878,6 @@ pub fn build_vote_recommendation_with_strategy(
             calendar_stock_haircut,
             ..
         } => (lock_days.max(1), calendar_stock_haircut),
-        _ => (DEFAULT_LOCK_DAYS, 0.0),
     };
     let lock_days = lock_days_override.unwrap_or(spec_lock_days).max(1);
     let (_, weekend_days_in_lockup) = forward_lockup_calendar(latest.day, lock_days);
@@ -1177,8 +1035,6 @@ pub fn build_vote_recommendation_with_strategy(
             min_votes_aero,
             ..
         } => (min_tvl_usd, min_votes_aero),
-        StrategySpec::LowBetaCore { min_tvl_usd, .. } => (min_tvl_usd, 0.0),
-        _ => (0.0, 0.0),
     };
     let slice_ref = stake_aero / (target_pools.len().max(1) as f64);
     let mut rejected_spikes: Vec<RejectedPoolRow> = latest
@@ -1829,52 +1685,43 @@ mod tests {
             w_default.contains_key(&PoolId::parse(capped_id).unwrap()),
             "LP emission cap must not exclude pool from DefaultStrategy: {w_default:?}"
         );
-
-        let w_trailing = recommend_weights(
-            &history,
-            &StrategySpec::TrailingApr { top_n: 1 },
-            10_000.0,
-            &LiquidationModel::default(),
-        );
-        assert!(
-            w_trailing.contains_key(&PoolId::parse(capped_id).unwrap()),
-            "LP emission cap must not exclude pool from TrailingApr: {w_trailing:?}"
-        );
     }
 
     #[test]
-    fn persistent_organic_fee_groups_mev_with_trading_fees_not_bribes() {
-        let steady_id = "0x00000000000000000000000000000000000000f1";
-        let mev_spike_id = "0x00000000000000000000000000000000000000f2";
-        let usdc = TokenId::parse("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+    fn capped_mean_and_cv_penalty_prefer_consistent_yield_without_penalizing_level() {
+        let steady_high = "0x00000000000000000000000000000000000000f1";
+        let spiky_low = "0x00000000000000000000000000000000000000f2";
 
+        // steady_high: 30% APR every day (mean=30, sd=0, cv=0 -> score=30)
+        // spiky_low: alternates $100 and $600 (mean below steady, high CV)
         let mut history = Vec::new();
-        for d in 0..5 {
-            let steady = make_pool(steady_id, 1_000_000.0, 500_000.0, 400.0);
-            let mut mev_pool = make_pool(mev_spike_id, 1_000_000.0, 500_000.0, 100.0);
-            // Large 1-day MEV spike on latest day: must be spike-capped with fees, NOT treated
-            // as an uncapped scheduled bribe.
-            if d == 4 {
-                mev_pool.rewards.push(TokenReward {
-                    token: usdc.clone(),
-                    symbol: "USDC".to_string(),
-                    amount: 5_000.0,
-                    spot_price_usd: 1.0,
-                    source: RewardSource::Mev,
-                });
-            }
-            history.push(make_day(20_790 + d, vec![steady, mev_pool]));
+        for d in 0..7 {
+            let spiky_fee = if d % 2 == 0 { 100.0 } else { 600.0 };
+            history.push(make_day(
+                20_790 + d,
+                vec![
+                    make_pool(steady_high, 1_000_000.0, 500_000.0, 410.0),
+                    make_pool(spiky_low, 1_000_000.0, 500_000.0, spiky_fee),
+                ],
+            ));
         }
 
-        let spec = StrategySpec::PersistentOrganicFee {
+        let spec = StrategySpec::DefaultStrategy {
             top_n: 1,
-            lookback_days: 5,
-            filter_spikes: true,
+            lookback_days: 7,
+            apr_cap_pct: 40.0,
+            vol_penalty: 0.25,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: DEFAULT_LOCK_DAYS,
+            min_tvl_usd: 50_000.0,
+            min_votes_aero: 200_000.0,
         };
-        let weights = recommend_weights(&history, &spec, 10_000.0, &LiquidationModel::default());
+        let w = recommend_weights(&history, &spec, 10_000.0, &LiquidationModel::default());
         assert!(
-            weights.contains_key(&PoolId::parse(steady_id).unwrap()),
-            "1-day MEV spike should be capped with trading fees, not beat steady pool: {weights:?}"
+            w.contains_key(&PoolId::parse(steady_high).unwrap()),
+            "expected steady high-mean zero-CV pool to win, got {w:?}"
         );
     }
 }

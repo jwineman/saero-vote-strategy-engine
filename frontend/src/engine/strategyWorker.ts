@@ -25,6 +25,8 @@ interface FilterPool {
   weekdayAprs10d: number[];
   voteRatio3d: number | null;
   voteRatio7d: number | null;
+  feeToTvl1d: number;
+  feeAccel1d7d: number | null;
   fortyAcresShare: number;
   autopilotShare: number;
 }

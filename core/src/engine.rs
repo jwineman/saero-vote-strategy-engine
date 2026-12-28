@@ -647,7 +647,18 @@ mod tests {
                 CompetitorSpec::Simulated {
                     id: "sim".to_string(),
                     label: "Sim Top 1".to_string(),
-                    policy: StrategySpec::TrailingApr { top_n: 1 },
+                    policy: StrategySpec::DefaultStrategy {
+                        top_n: 1,
+                        lookback_days: 1,
+                        apr_cap_pct: 0.0,
+                        vol_penalty: 0.0,
+                        vote_flow_beta: 0.0,
+                        vote_flow_7d_inflow_beta: 0.0,
+                        calendar_stock_haircut: 0.0,
+                        lock_days: 2,
+                        min_tvl_usd: 0.0,
+                        min_votes_aero: 0.0,
+                    },
                     tranches: NonZeroUsize::new(1).unwrap(),
                     cooldown_hours: 24,
                     compounding: CompoundingMode::PayoutUsdc,
@@ -692,8 +703,8 @@ mod tests {
             liquidation: LiquidationModel::default(),
             competitors: vec![CompetitorSpec::Simulated {
                 id: "sim".to_string(),
-                label: "Post-Dilution".to_string(),
-                policy: StrategySpec::PostDilutionYield { top_n: 1 },
+                label: "Wingman".to_string(),
+                policy: crate::policy::default_strategy(),
                 tranches: NonZeroUsize::new(1).unwrap(),
                 cooldown_hours: 24,
                 compounding: CompoundingMode::PayoutUsdc,
@@ -899,7 +910,18 @@ mod tests {
             liquidation: LiquidationModel::gross(),
         };
 
-        let strat = StrategySpec::TrailingApr { top_n: 1 };
+        let strat = StrategySpec::DefaultStrategy {
+            top_n: 1,
+            lookback_days: 1,
+            apr_cap_pct: 0.0,
+            vol_penalty: 0.0,
+            vote_flow_beta: 0.0,
+            vote_flow_7d_inflow_beta: 0.0,
+            calendar_stock_haircut: 0.0,
+            lock_days: crate::policy::DEFAULT_LOCK_DAYS,
+            min_tvl_usd: 0.0,
+            min_votes_aero: 0.0,
+        };
         let res = evaluate_strategy(&days, &strat, &cfg).unwrap();
         assert_eq!(res.series.len(), 3);
         assert!(res.series[0].allocations.contains_key(&p0));

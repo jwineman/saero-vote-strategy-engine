@@ -117,27 +117,6 @@ fn sanitize_csv_field(raw: &str) -> String {
 
 fn validate_strategy_bounds(spec: &StrategySpec) -> std::result::Result<(), String> {
     match *spec {
-        StrategySpec::TrailingApr { top_n }
-        | StrategySpec::PostDilutionYield { top_n }
-        | StrategySpec::LowBetaCore { top_n, .. } => {
-            if top_n == 0 || top_n > MAX_TOP_N {
-                return Err(format!("top_n must be between 1 and {MAX_TOP_N}"));
-            }
-        }
-        StrategySpec::PersistentOrganicFee {
-            top_n,
-            lookback_days,
-            ..
-        } => {
-            if top_n == 0 || top_n > MAX_TOP_N {
-                return Err(format!("top_n must be between 1 and {MAX_TOP_N}"));
-            }
-            if lookback_days == 0 || lookback_days > MAX_LOOKBACK_DAYS {
-                return Err(format!(
-                    "lookback_days must be between 1 and {MAX_LOOKBACK_DAYS}"
-                ));
-            }
-        }
         StrategySpec::DefaultStrategy {
             top_n,
             lookback_days,
