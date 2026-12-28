@@ -424,8 +424,12 @@ pub async fn fetch_v3_incentive_programs(
         .collect())
 }
 
-/// Indexes one finalized V3 UTC day (fees + bribes + reserve TVL + votes) from
-/// Base archive RPC + DeFiLlama and writes an immutable `FinalizedMarketDay`.
+/// Default ratio of peak 3h market fee to median 3h market fee on a day that triggers
+/// adaptive `3h` slice emission instead of a single merged `24h` interval.
+pub const ADAPTIVE_SURGE_MULTIPLIER: f64 = 1.5;
+
+/// Indexes one finalized V3 UTC day from Base archive RPC + DeFiLlama and writes an immutable
+/// `FinalizedMarketDay` (`24h` merged interval).
 pub async fn sync_v3_market_day(
     rpc: &RpcPool,
     store: &mut LocalFileSnapshotStore,
@@ -433,11 +437,34 @@ pub async fn sync_v3_market_day(
     incentives: &[V3IncentiveProgram],
     day: UtcDay,
 ) -> Result<FinalizedMarketDay, SyncError> {
-    if let Some(existing) = store
-        .get_market_day(ProtocolEra::V3, day)
-        .map_err(WriteError::Store)?
+    let mut written =
+        sync_v3_market_day_adaptive(rpc, store, gauges, incentives, day, false).await?;
+    written
+        .pop()
+        .ok_or_else(|| SyncError::MissingData(format!("no intervals written for {}", day.to_iso())))
+}
+
+/// Indexes one finalized V3 UTC day as either:
+/// - `1 × 24h` merged `FinalizedMarketDay` (when `!adaptive` or the day is calm), OR
+/// - `8 × 3h` adaptive `MarketInterval` slices (when `adaptive` and peak `3h` market fee
+///   reaches `>= ADAPTIVE_SURGE_MULTIPLIER ×` median `3h` fee on that day).
+///
+/// Uses the same `FEE_INTEGRATION_SUBSTEPS = 8` checkpoint samples (`zero` extra RPC calls
+/// for fees and votes); `tvl_usd`, spot prices, and `token_quote_curves` are shared from `blk_end`.
+pub async fn sync_v3_market_day_adaptive(
+    rpc: &RpcPool,
+    store: &mut LocalFileSnapshotStore,
+    gauges: &[V3GaugeEntry],
+    incentives: &[V3IncentiveProgram],
+    day: UtcDay,
+    adaptive: bool,
+) -> Result<Vec<FinalizedMarketDay>, SyncError> {
+    if !adaptive
+        && let Some(existing) = store
+            .get_market_day(ProtocolEra::V3, day)
+            .map_err(WriteError::Store)?
     {
-        return Ok(existing);
+        return Ok(vec![existing]);
     }
 
     let approx_start = (V3_ANCHOR_BLOCK as i64 + (day.start_ts() - V3_ANCHOR_TS) / 2)
@@ -595,6 +622,12 @@ pub async fn sync_v3_market_day(
     })?;
 
     let mut pools = Vec::with_capacity(gauges.len());
+    let num_substeps = sample_blocks.len().saturating_sub(1);
+    let mut substep_market_fees = vec![0.0_f64; num_substeps];
+    // Per-gauge cached data needed if this day splits into adaptive 3h slices.
+    let mut gauge_substep_fees: Vec<Option<Vec<(f64, f64)>>> = Vec::with_capacity(gauges.len());
+    let mut gauge_tvls: Vec<f64> = Vec::with_capacity(gauges.len());
+
     for (idx, g) in gauges.iter().enumerate() {
         let end_state = sampled_states
             .last()
@@ -610,6 +643,7 @@ pub async fn sync_v3_market_day(
         let bal0 = parse_u256_f64(tvl_res[idx * 2].as_deref()) / 10_f64.powi(g.dec0);
         let bal1 = parse_u256_f64(tvl_res[idx * 2 + 1].as_deref()) / 10_f64.powi(g.dec1);
         let tvl_usd = (bal0 * px0 + bal1 * px1).max(0.0);
+        gauge_tvls.push(tvl_usd);
 
         let gauge_samples: Vec<(Option<(f64, f64)>, f64)> = sampled_states
             .iter()
@@ -620,8 +654,18 @@ pub async fn sync_v3_market_day(
                 )
             })
             .collect();
-        let (amt0, amt1) =
-            integrate_fee_accumulator_samples(&gauge_samples, g.dec0, g.dec1, px0, px1, tvl_usd);
+        let sub_fees =
+            integrate_fee_subintervals(&gauge_samples, g.dec0, g.dec1, px0, px1, tvl_usd);
+        let mut amt0 = 0.0_f64;
+        let mut amt1 = 0.0_f64;
+        for (k, &(f0, f1)) in sub_fees.iter().enumerate() {
+            amt0 += f0;
+            amt1 += f1;
+            if k < substep_market_fees.len() {
+                substep_market_fees[k] += (f0 * px0 + f1 * px1).max(0.0);
+            }
+        }
+        gauge_substep_fees.push(Some(sub_fees));
 
         // `VotingRewardsManager.feeRewardPerVotingPower()` aggregates all fee-stream revenue
         // notified to voters (base swap fees, Slipstream V3 dynamic fees, and any MEV tax routed
@@ -702,6 +746,118 @@ pub async fn sync_v3_market_day(
     let token_quote_curves =
         fetch_archive_quote_curves(rpc, &tag_end, &quote_targets, &routes).await?;
 
+    let now_ts = now_unix_secs();
+    if adaptive
+        && num_substeps >= 2
+        && should_split_adaptive_day(&substep_market_fees, ADAPTIVE_SURGE_MULTIPLIER)
+    {
+        let mut slices = Vec::with_capacity(num_substeps);
+        let day_span_secs = day_end - day_start;
+        for k in 0..num_substeps {
+            let sub_blk_start = sample_blocks[k];
+            let sub_blk_end = sample_blocks[k + 1];
+            let sub_ts_start = day_start + (day_span_secs * (k as i64)) / (num_substeps as i64);
+            let sub_ts_end = day_start + (day_span_secs * ((k + 1) as i64)) / (num_substeps as i64);
+            let sub_duration_h = ((sub_ts_end - sub_ts_start).max(1) as f64) / 3_600.0;
+            let end_state = &sampled_states[k + 1];
+
+            let mut slice_pools = Vec::with_capacity(gauges.len());
+            for (idx, g) in gauges.iter().enumerate() {
+                let votes = parse_u256_f64(end_state[gauges.len() + idx].as_deref()) / 1e18;
+                let tvl_usd = gauge_tvls[idx];
+                let px0 = prices.get(g.token0.address()).copied().unwrap_or(0.0);
+                let px1 = prices.get(g.token1.address()).copied().unwrap_or(0.0);
+                let (amt0, amt1) = gauge_substep_fees[idx]
+                    .as_deref()
+                    .and_then(|v| v.get(k))
+                    .copied()
+                    .unwrap_or((0.0, 0.0));
+
+                let mut rewards = Vec::new();
+                if amt0 > 0.0 {
+                    rewards.push(TokenReward {
+                        token: g.token0.clone(),
+                        symbol: g.sym0.clone(),
+                        amount: amt0,
+                        spot_price_usd: px0,
+                        source: RewardSource::TradingFee,
+                    });
+                }
+                if amt1 > 0.0 {
+                    rewards.push(TokenReward {
+                        token: g.token1.clone(),
+                        symbol: g.sym1.clone(),
+                        amount: amt1,
+                        spot_price_usd: px1,
+                        source: RewardSource::TradingFee,
+                    });
+                }
+                for prog in incentives.iter().filter(|p| p.pool_id == g.pool_id) {
+                    let overlap =
+                        (prog.end_ts.min(sub_ts_end) - prog.start_ts.max(sub_ts_start)).max(0);
+                    if overlap > 0 {
+                        let frac = (overlap as f64) / ((prog.end_ts - prog.start_ts) as f64);
+                        let amt = prog.amount_scaled * frac;
+                        if amt > 0.0 {
+                            let px = prices.get(prog.token.address()).copied().unwrap_or(0.0);
+                            rewards.push(TokenReward {
+                                token: prog.token.clone(),
+                                symbol: prog.symbol.clone(),
+                                amount: amt,
+                                spot_price_usd: px,
+                                source: RewardSource::BribeIncentive,
+                            });
+                        }
+                    }
+                }
+                if votes <= 0.0 && tvl_usd <= 0.0 && rewards.is_empty() {
+                    continue;
+                }
+                slice_pools.push(PoolDayFacts {
+                    pool_id: g.pool_id.clone(),
+                    gauge_id: Some(g.gauge_id.clone()),
+                    symbol: g.display_symbol(),
+                    token0: g.token0.clone(),
+                    token1: g.token1.clone(),
+                    kind: g.kind,
+                    fee_tier: g.fee_tier,
+                    tvl_usd,
+                    aero_earning_share: None,
+                    total_votes_aero: votes,
+                    gauge_cap_votes: None,
+                    rewards,
+                });
+            }
+
+            let slice = FinalizedMarketDay {
+                schema_version: SCHEMA_VERSION,
+                day,
+                era: ProtocolEra::V3,
+                start_block: Some(sub_blk_start),
+                start_timestamp: Some(sub_ts_start),
+                block_number: sub_blk_end,
+                block_timestamp: if k + 1 == num_substeps {
+                    blk_end_ts
+                } else {
+                    sub_ts_end
+                },
+                duration_hours: sub_duration_h,
+                aero_price_usd,
+                pools: slice_pools,
+                token_quote_curves: token_quote_curves.clone(),
+            };
+            match store.put_validated_market_day(&slice, now_ts) {
+                Ok(())
+                | Err(WriteError::Store(aero_autovoter_core::ports::StoreError::AlreadyExists(
+                    _,
+                ))) => {}
+                Err(e) => return Err(e.into()),
+            }
+            slices.push(slice);
+        }
+        return Ok(slices);
+    }
+
     let snapshot = FinalizedMarketDay {
         schema_version: SCHEMA_VERSION,
         day,
@@ -716,8 +872,13 @@ pub async fn sync_v3_market_day(
         token_quote_curves,
     };
 
-    store.put_validated_market_day(&snapshot, now_unix_secs())?;
-    Ok(snapshot)
+    match store.put_validated_market_day(&snapshot, now_ts) {
+        Ok(()) => {}
+        Err(WriteError::Store(aero_autovoter_core::ports::StoreError::AlreadyExists(_)))
+            if adaptive => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(vec![snapshot])
 }
 
 /// Discovers all 40acres `sAERO` `tokenId`s held across `PortfolioManager` factories at `"latest"`.
@@ -1305,12 +1466,76 @@ pub fn substep_blocks(blk_start: u64, blk_end: u64, substeps: usize) -> Vec<u64>
     blocks
 }
 
+/// Returns `true` when peak `3h` market fee on a day exceeds `multiplier ×` the median
+/// `3h` market fee on that day, triggering adaptive `3h` interval emission.
+#[must_use]
+pub fn should_split_adaptive_day(substep_fees_usd: &[f64], multiplier: f64) -> bool {
+    let mut positive: Vec<f64> = substep_fees_usd
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if positive.len() < 2 {
+        return false;
+    }
+    positive.sort_by(f64::total_cmp);
+    let mid = positive.len() / 2;
+    let median = if positive.len() % 2 == 1 {
+        positive[mid]
+    } else {
+        0.5 * (positive[mid - 1] + positive[mid])
+    };
+    let max_fee = *positive.last().unwrap_or(&0.0);
+    median > 0.0 && max_fee >= median * multiplier.max(1.0)
+}
+
 /// Integrates `feeRewardPerVotingPower()` across ordered intra-day samples
-/// `(fr_pair, total_supply_raw)` using composite trapezoidal integration.
+/// `(fr_pair, total_supply_raw)`, returning one `(amt0, amt1)` delta per sub-interval.
 ///
 /// Any sub-interval where voting power is in a launch ramp (`< 1,000 AERO` or `> 10x` jump),
 /// where either boundary read failed, or where the sub-interval fee fails plausibility
-/// is skipped individually rather than discarding the entire 24h day.
+/// yields `(0.0, 0.0)` individually rather than discarding the entire 24h day.
+#[must_use]
+pub fn integrate_fee_subintervals(
+    samples: &[(Option<(f64, f64)>, f64)],
+    dec0: i32,
+    dec1: i32,
+    px0: f64,
+    px1: f64,
+    tvl_usd: f64,
+) -> Vec<(f64, f64)> {
+    let scale0 = FEE_ACCUMULATOR_PRECISION * 10_f64.powi(dec0);
+    let scale1 = FEE_ACCUMULATOR_PRECISION * 10_f64.powi(dec1);
+    let mut out = Vec::with_capacity(samples.len().saturating_sub(1));
+
+    for pair in samples.windows(2) {
+        let (fr_a, sa) = pair[0];
+        let (fr_b, sb) = pair[1];
+        let ramp = sa < 1_000e18 || sb < 1_000e18 || sb > sa * 10.0;
+        if ramp {
+            out.push((0.0, 0.0));
+            continue;
+        }
+        let (Some((f0a, f1a)), Some((f0b, f1b))) = (fr_a, fr_b) else {
+            out.push((0.0, 0.0));
+            continue;
+        };
+        let avg_sup = 0.5 * (sa + sb);
+        let df0 = (f0b - f0a).max(0.0);
+        let df1 = (f1b - f1a).max(0.0);
+        let amt0 = df0 * avg_sup / scale0;
+        let amt1 = df1 * avg_sup / scale1;
+        if is_plausible_daily_trading_fee(amt0, px0, amt1, px1, tvl_usd) {
+            out.push((amt0, amt1));
+        } else {
+            out.push((0.0, 0.0));
+        }
+    }
+
+    out
+}
+
+/// Sums [`integrate_fee_subintervals`] across all intra-day samples into a 24h total.
 #[must_use]
 pub fn integrate_fee_accumulator_samples(
     samples: &[(Option<(f64, f64)>, f64)],
@@ -1320,33 +1545,9 @@ pub fn integrate_fee_accumulator_samples(
     px1: f64,
     tvl_usd: f64,
 ) -> (f64, f64) {
-    let scale0 = FEE_ACCUMULATOR_PRECISION * 10_f64.powi(dec0);
-    let scale1 = FEE_ACCUMULATOR_PRECISION * 10_f64.powi(dec1);
-    let mut total0 = 0.0_f64;
-    let mut total1 = 0.0_f64;
-
-    for pair in samples.windows(2) {
-        let (fr_a, sa) = pair[0];
-        let (fr_b, sb) = pair[1];
-        let ramp = sa < 1_000e18 || sb < 1_000e18 || sb > sa * 10.0;
-        if ramp {
-            continue;
-        }
-        let (Some((f0a, f1a)), Some((f0b, f1b))) = (fr_a, fr_b) else {
-            continue;
-        };
-        let avg_sup = 0.5 * (sa + sb);
-        let df0 = (f0b - f0a).max(0.0);
-        let df1 = (f1b - f1a).max(0.0);
-        let amt0 = df0 * avg_sup / scale0;
-        let amt1 = df1 * avg_sup / scale1;
-        if is_plausible_daily_trading_fee(amt0, px0, amt1, px1, tvl_usd) {
-            total0 += amt0;
-            total1 += amt1;
-        }
-    }
-
-    (total0, total1)
+    integrate_fee_subintervals(samples, dec0, dec1, px0, px1, tvl_usd)
+        .into_iter()
+        .fold((0.0, 0.0), |(a0, a1), (b0, b1)| (a0 + b0, a1 + b1))
 }
 
 /// Guards against intra-day `feeRewardPerVotingPower()` accumulator blowups when
@@ -1441,6 +1642,24 @@ mod tests {
             "expected 44_000.0 token0 across 3 clean sub-intervals, got {amt0}"
         );
         assert_eq!(amt1, 0.0);
+    }
+
+    #[test]
+    fn should_split_adaptive_day_triggers_only_on_fee_surge() {
+        let calm = [100.0, 105.0, 98.0, 102.0, 101.0, 99.0, 103.0, 100.0];
+        assert!(!should_split_adaptive_day(&calm, ADAPTIVE_SURGE_MULTIPLIER));
+
+        let surge = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 220.0, 180.0];
+        assert!(should_split_adaptive_day(&surge, ADAPTIVE_SURGE_MULTIPLIER));
+
+        assert!(!should_split_adaptive_day(
+            &[100.0],
+            ADAPTIVE_SURGE_MULTIPLIER
+        ));
+        assert!(!should_split_adaptive_day(
+            &[0.0, 0.0],
+            ADAPTIVE_SURGE_MULTIPLIER
+        ));
     }
 
     #[test]

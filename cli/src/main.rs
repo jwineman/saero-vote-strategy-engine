@@ -23,6 +23,7 @@ use aero_autovoter_indexer::sync::{
     discover_40a_saero_token_ids, discover_v3_gauges, discover_wallet_saero_nfts,
     fetch_live_gauge_votes, fetch_live_nft_state, fetch_v3_incentive_programs, load_v3_gauges,
     sync_40a_v3_voter_day, sync_autopilot_v3_voter_day, sync_v3_market_day,
+    sync_v3_market_day_adaptive,
 };
 use clap::{Parser, Subcommand};
 use output::{OutputFormat, OutputFormatArgs, format_structured};
@@ -64,6 +65,9 @@ enum Commands {
     SyncDay {
         #[arg(long)]
         date: String,
+        /// Emit adaptive 3h slices on surge days (peak 3h fee >= 1.5x median) instead of 1 x 24h day
+        #[arg(long, default_value_t = false)]
+        adaptive: bool,
     },
     /// Index 40acres's historical on-chain V3 allocations for one finalized UTC day
     SyncVoterDay {
@@ -224,20 +228,29 @@ async fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
             );
             Ok(ExitCode::SUCCESS)
         }
-        Commands::SyncDay { date } => {
+        Commands::SyncDay { date, adaptive } => {
             let day = UtcDay::parse_iso(&date)?;
             let rpc = RpcPool::new(resolve_rpc_pool())?;
             let gauges = load_v3_gauges(&cli.data_dir)?;
             let incentives = fetch_v3_incentive_programs(&rpc, &gauges).await?;
-            let snap = sync_v3_market_day(&rpc, &mut store, &gauges, &incentives, day).await?;
+            let snaps =
+                sync_v3_market_day_adaptive(&rpc, &mut store, &gauges, &incentives, day, adaptive)
+                    .await?;
             store.rebuild_compacted_index()?;
-            let gross_usd: f64 = snap.pools.iter().map(|p| p.gross_revenue_usd()).sum();
+            let gross_usd: f64 = snaps
+                .iter()
+                .flat_map(|s| s.pools.iter())
+                .map(|p| p.gross_revenue_usd())
+                .sum();
+            let last = snaps.last().ok_or("no intervals returned")?;
             println!(
-                "Synced {}: block={}, pools={}, gross_rev=${gross_usd:.2}, AERO=${:.4} ({} bribe programs)",
-                snap.day.to_iso(),
-                snap.block_number,
-                snap.pools.len(),
-                snap.aero_price_usd,
+                "Synced {} ({} interval{}): last_block={}, pools={}, gross_rev=${gross_usd:.2}, AERO=${:.4} ({} bribe programs)",
+                last.day.to_iso(),
+                snaps.len(),
+                if snaps.len() == 1 { "" } else { "s" },
+                last.block_number,
+                last.pools.len(),
+                last.aero_price_usd,
                 incentives.len()
             );
             Ok(ExitCode::SUCCESS)

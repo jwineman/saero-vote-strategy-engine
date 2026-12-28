@@ -78,23 +78,50 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
-/// Layer 1 write-time gate for `FinalizedMarketDay`.
+/// Layer 1 write-time gate for `FinalizedMarketDay` / `MarketInterval`.
+/// Full daily snapshots (`duration_hours >= 23.0`) enforce `day.end_ts()` finalization
+/// and `MAX_BLOCK_DRIFT_SECS`; sub-day adaptive intervals enforce `block_timestamp <= now_ts`
+/// and a bounded `start_timestamp < block_timestamp`.
 pub fn validate_market_day(
     snapshot: &FinalizedMarketDay,
     now_ts: i64,
 ) -> Result<(), ValidationError> {
-    let day_end = snapshot.day.end_ts();
-    if day_end > now_ts {
-        return Err(ValidationError::NotFinalized {
-            day_end_ts: day_end,
-            now_ts,
-        });
-    }
-    if (snapshot.block_timestamp - day_end).abs() > MAX_BLOCK_DRIFT_SECS {
-        return Err(ValidationError::BlockTimestampOutOfWindow {
-            block_timestamp: snapshot.block_timestamp,
-            expected_ts: day_end,
-        });
+    if snapshot.duration_hours >= 23.0 {
+        let day_end = snapshot.day.end_ts();
+        if day_end > now_ts {
+            return Err(ValidationError::NotFinalized {
+                day_end_ts: day_end,
+                now_ts,
+            });
+        }
+        if (snapshot.block_timestamp - day_end).abs() > MAX_BLOCK_DRIFT_SECS {
+            return Err(ValidationError::BlockTimestampOutOfWindow {
+                block_timestamp: snapshot.block_timestamp,
+                expected_ts: day_end,
+            });
+        }
+    } else {
+        if snapshot.block_timestamp > now_ts {
+            return Err(ValidationError::NotFinalized {
+                day_end_ts: snapshot.block_timestamp,
+                now_ts,
+            });
+        }
+        let start_ts = snapshot.start_timestamp.unwrap_or(snapshot.block_timestamp);
+        if start_ts >= snapshot.block_timestamp {
+            return Err(ValidationError::BlockTimestampOutOfWindow {
+                block_timestamp: snapshot.block_timestamp,
+                expected_ts: start_ts + 1,
+            });
+        }
+        if snapshot.block_timestamp < snapshot.day.start_ts() - MAX_BLOCK_DRIFT_SECS
+            || snapshot.block_timestamp > snapshot.day.end_ts() + MAX_BLOCK_DRIFT_SECS
+        {
+            return Err(ValidationError::BlockTimestampOutOfWindow {
+                block_timestamp: snapshot.block_timestamp,
+                expected_ts: snapshot.day.end_ts(),
+            });
+        }
     }
     if !snapshot.aero_price_usd.is_finite() || snapshot.aero_price_usd <= 0.0 {
         return Err(ValidationError::NonPositiveAeroPrice(
@@ -302,5 +329,28 @@ mod tests {
         };
         let err = validate_voter_day(&voter, Some(&market), day.end_ts() + 600).unwrap_err();
         assert!(matches!(err, ValidationError::VoterExceedsPoolVotes { .. }));
+    }
+
+    #[test]
+    fn accepts_finalized_3h_adaptive_interval_and_rejects_unbounded_slice() {
+        let day = UtcDay::parse_iso("2026-12-03").unwrap();
+        let mut slice = sample_market_day(day);
+        slice.duration_hours = 3.0;
+        slice.start_timestamp = Some(day.start_ts());
+        slice.block_timestamp = day.start_ts() + 3 * 3_600;
+        assert!(validate_market_day(&slice, day.start_ts() + 4 * 3_600).is_ok());
+
+        // Reject before interval end timestamp has finalized.
+        assert!(matches!(
+            validate_market_day(&slice, day.start_ts() + 2 * 3_600),
+            Err(ValidationError::NotFinalized { .. })
+        ));
+
+        // Reject missing/invalid start_timestamp on sub-day slice.
+        slice.start_timestamp = None;
+        assert!(matches!(
+            validate_market_day(&slice, day.end_ts() + 600),
+            Err(ValidationError::BlockTimestampOutOfWindow { .. })
+        ));
     }
 }
