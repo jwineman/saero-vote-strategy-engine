@@ -625,7 +625,7 @@ pub fn recommend_weights(
                                 .map(|cand| {
                                     cand.rewards
                                         .iter()
-                                        .filter(|r| r.source == RewardSource::TradingFee)
+                                        .filter(|r| r.source.is_fee_stream())
                                         .map(|r| r.gross_usd())
                                         .sum::<f64>()
                                 })
@@ -635,7 +635,7 @@ pub fn recommend_weights(
                     let latest_fees: f64 = p
                         .rewards
                         .iter()
-                        .filter(|r| r.source == RewardSource::TradingFee)
+                        .filter(|r| r.source.is_fee_stream())
                         .map(|r| r.gross_usd())
                         .sum();
                     let effective_fees = if filter_spikes && median_fees > 0.0 {
@@ -643,14 +643,14 @@ pub fn recommend_weights(
                     } else {
                         median_fees
                     };
-                    let bribes_and_mev: f64 = p
+                    let bribes: f64 = p
                         .rewards
                         .iter()
-                        .filter(|r| r.source != RewardSource::TradingFee)
+                        .filter(|r| !r.source.is_fee_stream())
                         .map(|r| r.gross_usd())
                         .sum();
                     let share = slice_votes / (p.total_votes_aero + slice_votes);
-                    let est_gross = (effective_fees + bribes_and_mev) * share;
+                    let est_gross = (effective_fees + bribes) * share;
                     let net_usd =
                         liquidate_to_usdc(est_gross, p.tvl_usd, p.fee_tier, p.kind, liquidation);
                     let apr = (net_usd / (slice_votes * aero_px)) * annual_factor;
@@ -1408,7 +1408,7 @@ pub fn build_mining_rows(
             let fee_usd: f64 = p
                 .rewards
                 .iter()
-                .filter(|r| matches!(r.source, RewardSource::TradingFee | RewardSource::Mev))
+                .filter(|r| r.source.is_fee_stream())
                 .map(crate::market::TokenReward::gross_usd)
                 .sum();
             let bribe_usd: f64 = p
@@ -1838,6 +1838,42 @@ mod tests {
         assert!(
             w_trailing.contains_key(&PoolId::parse(capped_id).unwrap()),
             "LP emission cap must not exclude pool from TrailingApr: {w_trailing:?}"
+        );
+    }
+
+    #[test]
+    fn persistent_organic_fee_groups_mev_with_trading_fees_not_bribes() {
+        let steady_id = "0x00000000000000000000000000000000000000f1";
+        let mev_spike_id = "0x00000000000000000000000000000000000000f2";
+        let usdc = TokenId::parse("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913").unwrap();
+
+        let mut history = Vec::new();
+        for d in 0..5 {
+            let steady = make_pool(steady_id, 1_000_000.0, 500_000.0, 400.0);
+            let mut mev_pool = make_pool(mev_spike_id, 1_000_000.0, 500_000.0, 100.0);
+            // Large 1-day MEV spike on latest day: must be spike-capped with fees, NOT treated
+            // as an uncapped scheduled bribe.
+            if d == 4 {
+                mev_pool.rewards.push(TokenReward {
+                    token: usdc.clone(),
+                    symbol: "USDC".to_string(),
+                    amount: 5_000.0,
+                    spot_price_usd: 1.0,
+                    source: RewardSource::Mev,
+                });
+            }
+            history.push(make_day(20_790 + d, vec![steady, mev_pool]));
+        }
+
+        let spec = StrategySpec::PersistentOrganicFee {
+            top_n: 1,
+            lookback_days: 5,
+            filter_spikes: true,
+        };
+        let weights = recommend_weights(&history, &spec, 10_000.0, &LiquidationModel::default());
+        assert!(
+            weights.contains_key(&PoolId::parse(steady_id).unwrap()),
+            "1-day MEV spike should be capped with trading fees, not beat steady pool: {weights:?}"
         );
     }
 }

@@ -623,6 +623,10 @@ pub async fn sync_v3_market_day(
         let (amt0, amt1) =
             integrate_fee_accumulator_samples(&gauge_samples, g.dec0, g.dec1, px0, px1, tvl_usd);
 
+        // `VotingRewardsManager.feeRewardPerVotingPower()` aggregates all fee-stream revenue
+        // notified to voters (base swap fees, Slipstream V3 dynamic fees, and any MEV tax routed
+        // via `_notifyFeesAndAdvanceHistory`). It is tagged `TradingFee` because the contract
+        // does not split MEV out separately; `RewardSource::Mev` stays reserved for a future split.
         let mut rewards = Vec::new();
         if amt0 > 0.0 {
             rewards.push(TokenReward {

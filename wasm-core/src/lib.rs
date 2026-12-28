@@ -226,7 +226,7 @@ pub fn build_filter_day_payload(
             let fee_usd: f64 = p
                 .rewards
                 .iter()
-                .filter(|r| matches!(r.source, RewardSource::TradingFee | RewardSource::Mev))
+                .filter(|r| r.source.is_fee_stream())
                 .map(aero_autovoter_core::market::TokenReward::gross_usd)
                 .sum();
             let bribe_usd: f64 = p
