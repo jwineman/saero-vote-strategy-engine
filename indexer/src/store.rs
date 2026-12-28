@@ -63,6 +63,19 @@ impl LocalFileSnapshotStore {
             .join(format!("{}.json", day.to_iso()))
     }
 
+    fn market_interval_path(&self, snap: &FinalizedMarketDay) -> PathBuf {
+        if snap.duration_hours < 23.0
+            && let Some(start_blk) = snap.start_block
+        {
+            self.root
+                .join("market")
+                .join(Self::era_slug(snap.era))
+                .join(format!("{}_b{start_blk}.json", snap.day.to_iso()))
+        } else {
+            self.market_path(snap.era, snap.day)
+        }
+    }
+
     fn voter_path(&self, voter: &ObservedVoterId, era: ProtocolEra, day: UtcDay) -> PathBuf {
         self.root
             .join("voter")
@@ -137,7 +150,7 @@ impl LocalFileSnapshotStore {
                 market_days.push(parsed);
             }
         }
-        market_days.sort_by_key(|d| (d.day, d.era));
+        market_days.sort_by_key(|d| (d.block_timestamp, d.era));
 
         let mut voter_days: Vec<FinalizedVoterDay> = Vec::new();
         let voter_root = self.root.join("voter");
@@ -273,7 +286,7 @@ impl SnapshotStore for LocalFileSnapshotStore {
     }
 
     fn put_market_day(&mut self, day: &FinalizedMarketDay) -> Result<(), StoreError> {
-        let path = self.market_path(day.era, day.day);
+        let path = self.market_interval_path(day);
         Self::write_once_json(&path, day)
     }
 
@@ -481,6 +494,28 @@ mod tests {
             }
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stores_multiple_3h_intervals_for_same_day_in_chronological_order() {
+        let dir = temp_store_dir("adaptive");
+        let mut store = LocalFileSnapshotStore::new(&dir);
+        let base_ts = UtcDay::parse_iso("2026-12-03").unwrap().start_ts();
+        for k in [1_u64, 0_u64] {
+            let mut s = sample_market("2026-12-03");
+            s.duration_hours = 3.0;
+            s.start_block = Some(70_000_000 + k * 5_400);
+            s.block_number = 70_000_000 + (k + 1) * 5_400;
+            s.start_timestamp = Some(base_ts + (k as i64) * 3 * 3_600);
+            s.block_timestamp = base_ts + ((k + 1) as i64) * 3 * 3_600;
+            store
+                .put_validated_market_day(&s, base_ts + 24 * 3_600)
+                .unwrap();
+        }
+        let idx = store.rebuild_compacted_index().unwrap();
+        assert_eq!(idx.market_days.len(), 2);
+        assert!(idx.market_days[0].block_timestamp < idx.market_days[1].block_timestamp);
         let _ = fs::remove_dir_all(&dir);
     }
 }
