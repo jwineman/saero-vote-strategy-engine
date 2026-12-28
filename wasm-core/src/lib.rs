@@ -3,7 +3,10 @@ use aero_autovoter_core::engine::{
     evaluate_strategy, run_backtest,
 };
 use aero_autovoter_core::liquidation::{LiquidationModel, deepest_token_tvl_map};
-use aero_autovoter_core::market::{FinalizedMarketDay, PoolDayFacts, PoolKind, RewardSource};
+use aero_autovoter_core::market::{
+    FinalizedMarketDay, PoolDayFacts, PoolKind, RewardSource, snapshot_days_ago,
+    trailing_window_days,
+};
 use aero_autovoter_core::policy::{
     StrategySpec, VotingStrategy, build_vote_recommendation_with_strategy, default_strategy,
     default_waterfill_strategy, forward_lockup_calendar, is_tokenized_stock_symbol,
@@ -159,33 +162,31 @@ pub fn build_filter_day_payload(
         (stake_aero / (n as f64)).max(1.0)
     };
 
-    let full_window = &history[history.len().saturating_sub(10)..];
+    let full_window = trailing_window_days(history, 10);
     let full_tvls: Vec<HashMap<TokenId, f64>> = full_window
         .iter()
         .map(|day| deepest_token_tvl_map(&day.pools))
         .collect();
-    let base_offset = full_window.len().saturating_sub(7);
-    let window_7d = &full_window[base_offset..];
+    let window_7d = trailing_window_days(history, 7);
+    let base_offset = full_window.len().saturating_sub(window_7d.len());
     let tvls_7d = &full_tvls[base_offset..];
 
-    let votes_3d_ago: HashMap<&PoolId, f64> = if history.len() >= 4 {
-        history[history.len() - 4]
-            .pools
-            .iter()
-            .map(|p| (&p.pool_id, p.total_votes_aero))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let votes_7d_ago: HashMap<&PoolId, f64> = if history.len() >= 8 {
-        history[history.len() - 8]
-            .pools
-            .iter()
-            .map(|p| (&p.pool_id, p.total_votes_aero))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let votes_3d_ago: HashMap<&PoolId, f64> = snapshot_days_ago(history, 3)
+        .map(|d| {
+            d.pools
+                .iter()
+                .map(|p| (&p.pool_id, p.total_votes_aero))
+                .collect()
+        })
+        .unwrap_or_default();
+    let votes_7d_ago: HashMap<&PoolId, f64> = snapshot_days_ago(history, 7)
+        .map(|d| {
+            d.pools
+                .iter()
+                .map(|p| (&p.pool_id, p.total_votes_aero))
+                .collect()
+        })
+        .unwrap_or_default();
 
     let latest_voter_votes = |vid: ObservedVoterId| -> HashMap<&PoolId, f64> {
         voter_map
@@ -774,6 +775,8 @@ mod tests {
                     schema_version: SCHEMA_VERSION,
                     day,
                     era: ProtocolEra::V3,
+                    start_block: None,
+                    start_timestamp: None,
                     block_number: 70_000_000 + k as u64,
                     block_timestamp: day.end_ts() - 30,
                     duration_hours: 24.0,
@@ -799,7 +802,6 @@ mod tests {
                                 spot_price_usd: 1.0,
                                 source: RewardSource::TradingFee,
                             }],
-                            substep_fees_usd: Vec::new(),
                         },
                         PoolDayFacts {
                             pool_id: p2.clone(),
@@ -820,7 +822,6 @@ mod tests {
                                 spot_price_usd: 1.0,
                                 source: RewardSource::TradingFee,
                             }],
-                            substep_fees_usd: Vec::new(),
                         },
                     ],
                 }

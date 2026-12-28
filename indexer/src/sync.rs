@@ -681,7 +681,6 @@ pub async fn sync_v3_market_day(
             // Dynamic LP AERO emission cap (`app.aero.xyz/docs`) — on-chain cap read not yet wired.
             gauge_cap_votes: None,
             rewards,
-            substep_fees_usd: Vec::new(),
         });
     }
 
@@ -707,6 +706,8 @@ pub async fn sync_v3_market_day(
         schema_version: SCHEMA_VERSION,
         day,
         era: ProtocolEra::V3,
+        start_block: Some(blk_start),
+        start_timestamp: Some(day.start_ts()),
         block_number: blk_end,
         block_timestamp: blk_end_ts,
         duration_hours: 24.0,

@@ -249,6 +249,8 @@ mod tests {
                 schema_version: SCHEMA_VERSION,
                 day,
                 era: ProtocolEra::LegacyV2,
+                start_block: None,
+                start_timestamp: None,
                 block_number: 51_104_227,
                 block_timestamp: day.end_ts() - 600,
                 duration_hours: 168.0,
@@ -282,7 +284,6 @@ mod tests {
                             source: RewardSource::BribeIncentive,
                         },
                     ],
-                    substep_fees_usd: Vec::new(),
                 }],
             }],
             voter_days: Vec::new(),
@@ -311,6 +312,8 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             day,
             era: ProtocolEra::V3,
+            start_block: None,
+            start_timestamp: None,
             block_number: 55_000_000,
             block_timestamp: day.end_ts() - 60,
             duration_hours: 24.0,
@@ -335,7 +338,6 @@ mod tests {
                     spot_price_usd: 1.0,
                     source: RewardSource::TradingFee,
                 }],
-                substep_fees_usd: Vec::new(),
             }],
         };
 
