@@ -750,6 +750,7 @@ mod tests {
                             fee_tier: Bps::new(5).unwrap(),
                             tvl_usd: 500_000.0,
                             total_votes_aero: 1_000_000.0 + (k as f64) * 20_000.0,
+                            aero_earning_share: None,
                             gauge_cap_votes: None,
                             rewards: vec![TokenReward {
                                 token: usdc.clone(),
@@ -770,6 +771,7 @@ mod tests {
                             fee_tier: Bps::new(5).unwrap(),
                             tvl_usd: 2_000_000.0,
                             total_votes_aero: 1_200_000.0,
+                            aero_earning_share: None,
                             gauge_cap_votes: None,
                             rewards: vec![TokenReward {
                                 token: usdc.clone(),

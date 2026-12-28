@@ -1468,6 +1468,7 @@ mod tests {
             kind: PoolKind::SlipstreamV3,
             fee_tier: Bps::new(5).unwrap(),
             tvl_usd: tvl,
+            aero_earning_share: None,
             total_votes_aero: votes,
             gauge_cap_votes: None,
             rewards: vec![TokenReward {
