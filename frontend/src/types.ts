@@ -236,9 +236,9 @@ export function recommendedScaleParams(stakeAero: number): {
   if (stakeAero < 15_000) return { top_n: 2, tranches: 1 };
   if (stakeAero < 50_000) return { top_n: 3, tranches: 1 };
   if (stakeAero < 150_000) return { top_n: 4, tranches: 1 };
-  if (stakeAero < 400_000) return { top_n: 6, tranches: 3 };
-  if (stakeAero < 800_000) return { top_n: 8, tranches: 3 };
-  return { top_n: 12, tranches: 3 };
+  if (stakeAero < 400_000) return { top_n: 6, tranches: 2 };
+  if (stakeAero < 800_000) return { top_n: 8, tranches: 2 };
+  return { top_n: 12, tranches: 2 };
 }
 
 export const DEFAULT_COOLDOWN_HOURS = 47;
