@@ -70,11 +70,11 @@ pub fn recommended_scale_params(stake_aero: f64) -> (usize, usize) {
     } else if stake_aero < 150_000.0 {
         (4, 1)
     } else if stake_aero < 400_000.0 {
-        (6, 3)
+        (6, 2)
     } else if stake_aero < 800_000.0 {
-        (8, 3)
+        (8, 2)
     } else {
-        (12, 3)
+        (12, 2)
     }
 }
 
@@ -1781,9 +1781,9 @@ mod tests {
         assert_eq!(recommended_scale_params(10_000.0), (2, 1));
         assert_eq!(recommended_scale_params(23_000.0), (3, 1));
         assert_eq!(recommended_scale_params(100_000.0), (4, 1));
-        assert_eq!(recommended_scale_params(250_000.0), (6, 3));
-        assert_eq!(recommended_scale_params(500_000.0), (8, 3));
-        assert_eq!(recommended_scale_params(1_200_000.0), (12, 3));
+        assert_eq!(recommended_scale_params(250_000.0), (6, 2));
+        assert_eq!(recommended_scale_params(500_000.0), (8, 2));
+        assert_eq!(recommended_scale_params(1_200_000.0), (12, 2));
     }
 
     #[test]
